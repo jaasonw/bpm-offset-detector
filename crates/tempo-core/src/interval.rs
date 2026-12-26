@@ -53,20 +53,21 @@ pub(crate) fn scan_intervals(
         i += INTERVAL_DELTA;
     }
 
-    // Fit a cubic through the coarse (interval, raw fitness) points, then
-    // subtract it from every coarse fitness value in place so comparisons
-    // across the BPM range aren't biased by the curve's overall shape.
+    // Fit a cubic in BPM space (`1 / interval`) rather than raw sample
+    // interval: the uniform noise floor scales as `1 / interval` (linear in
+    // BPM), so a cubic in interval space under-fits the steep 245–260 BPM edge
+    // over a 6.5:1 range and leaves a positive bias hump near max_bpm.
     let xs: Vec<f64> = coarse_indices
         .iter()
-        .map(|&idx| (min_interval + idx) as f64)
+        .map(|&idx| interval_to_bpm(sample_rate, min_interval, idx))
         .collect();
     let ys: Vec<f64> = coarse_indices.iter().map(|&idx| fitness[idx]).collect();
     let coefs = polyfit_cubic(&xs, &ys);
 
     let mut max_fitness = 0.001f64;
     for &idx in &coarse_indices {
-        let interval = (min_interval + idx) as f64;
-        fitness[idx] -= polyval(&coefs, interval);
+        let bpm = interval_to_bpm(sample_rate, min_interval, idx);
+        fitness[idx] -= polyval(&coefs, bpm);
         max_fitness = max_fitness.max(fitness[idx]);
     }
 
@@ -82,6 +83,7 @@ pub(crate) fn scan_intervals(
                 &mut fitness,
                 &mut gapdata,
                 onsets,
+                sample_rate,
                 min_interval,
                 &coefs,
                 begin,
@@ -101,10 +103,12 @@ pub(crate) fn scan_intervals(
 /// Fills in any not-yet-computed (`== 0.0`) fitness entries in
 /// `[begin, end)` at full resolution, normalizing each with the same cubic
 /// fit used for the coarse scan and flooring at 0.1.
+#[allow(clippy::too_many_arguments)]
 fn fill_interval_range(
     fitness: &mut [f64],
     gapdata: &mut GapData,
     onsets: &[Onset],
+    sample_rate: u32,
     min_interval: usize,
     coefs: &[f64],
     begin: usize,
@@ -118,7 +122,7 @@ fn fill_interval_range(
         if fitness[i] == 0.0 {
             let interval = min_interval + i;
             let mut f = gapdata.confidence_for_interval(onsets, interval);
-            f -= polyval(coefs, interval as f64);
+            f -= polyval(coefs, interval_to_bpm(sample_rate, min_interval, i));
             fitness[i] = f.max(0.1);
         }
     }

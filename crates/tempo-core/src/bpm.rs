@@ -61,11 +61,17 @@ pub(crate) fn calculate_bpm_with_context(
     round_bpm_values(&mut gapdata, onsets, sample_rate, &mut tempo);
 
     // If the fitness of the first and second option is very close, ask for
-    // a second opinion at full precision.
+    // a second opinion at full precision on the top candidates, subtracting the
+    // expected uniform noise floor so high-BPM intervals (250–260 BPM) do not
+    // win on window-fill bias alone.
     if tempo.len() >= 2 && tempo[0].fitness / tempo[1].fitness < 1.05 {
+        tempo.truncate(5);
+        let n = onsets.len() as f64;
         for t in tempo.iter_mut() {
             let interval_f = sample_rate as f64 * 60.0 / t.bpm;
-            t.fitness = gapdata.confidence_for_bpm(onsets, interval_f);
+            let raw = gapdata.confidence_for_bpm(onsets, interval_f);
+            let expected_uniform = 1.5 * n * 0.54 * (2048.0 / interval_f);
+            t.fitness = (raw - expected_uniform).max(0.0);
         }
         tempo.sort_by(|a, b| b.fitness.total_cmp(&a.fitness));
     }
@@ -204,7 +210,7 @@ fn apply_subharmonic_preference(
     // comes from its own structure, not the window bias this pass exists
     // to correct.
     let scan_uncertain =
-        tempo.len() >= 2 && tempo[0].fitness / tempo[1].fitness < SCAN_UNCERTAINTY_MARGIN;
+        tempo.len() < 2 || tempo[0].fitness / tempo[1].fitness < SCAN_UNCERTAINTY_MARGIN;
 
     if beat_dominant && subdivision_salient && substantial_support && scan_uncertain {
         let fitness = gapdata.confidence_for_bpm(onsets, sub_interval);
@@ -411,12 +417,10 @@ fn apply_ratio_promotion(
     false
 }
 
-/// Minimum weighted support ratio for a 3:2 compound-meter demotion. Lower
-/// than `FUNDAMENTAL_SUPPORT_RATIO` (0.45) because `gapdata` gives offbeat
-/// credit only at 1/2, so a shuffle/triplet track's 2/3 hits score on the
-/// 1.5x grid (wrapping onto 0 and 1/2) while receiving zero offbeat bonus on
-/// the true 1x grid.
-const COMPOUND_3_2_SUPPORT_RATIO: f64 = 0.30;
+/// Minimum weighted support ratio for a 3:2 compound-meter demotion. Measured
+/// at 0.954 on Golden and 0.615 on Jishou Mushoku; 0.55 keeps both while
+/// rejecting straight 4/4 songs with incidental triplet syncopation.
+const COMPOUND_3_2_SUPPORT_RATIO: f64 = 0.55;
 
 /// Minimum subdivision salience for a 3:2 compound-meter demotion. Lower than
 /// the /3 pass's 0.35 because the 3:2 pass also requires raw triplet density
@@ -486,7 +490,7 @@ fn apply_compound_3_2_demotion(
         let triplet_density = triplet_weight / 0.30;
         let duple_density = duple_weight / 0.16;
 
-        if triplet_weight > 0.0 && triplet_density >= 2.0 * duple_density {
+        if triplet_weight > 0.0 && triplet_density >= 2.5 * duple_density {
             let promoted = tempo.remove(k);
             tempo.insert(0, promoted);
             return true;
