@@ -19,7 +19,15 @@ export async function decodeToMono(
     window.AudioContext ||
     (window as unknown as { webkitAudioContext: typeof AudioContext })
       .webkitAudioContext;
-  const audioCtx = new AudioContextCtor();
+  // Request 44.1 kHz to match tempo-core's fixed-sample window sizes (1024/256
+  // FFT, 2048-sample gap window) and native tempo-cli output; without this,
+  // Windows/macOS AudioContext defaults to 48 kHz and shifts onset/gap timing.
+  let audioCtx: AudioContext;
+  try {
+    audioCtx = new AudioContextCtor({ sampleRate: 44100 });
+  } catch {
+    audioCtx = new AudioContextCtor();
+  }
   let audioBuffer: AudioBuffer;
   try {
     audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);

@@ -145,10 +145,17 @@ export default function Analyzer() {
           maxBpm: mx,
         });
         setSections(detected);
-        const firstIdx = Math.max(
-          0,
-          detected.findIndex((s) => s.steady && s.results.length > 0),
-        );
+        // Pick the longest steady section by default so a short intro doesn't
+        // overshadow the main groove on multi-section songs.
+        let bestIdx = 0;
+        let bestDur = -1;
+        detected.forEach((s, i) => {
+          if (s.steady && s.results.length > 0 && s.end - s.start > bestDur) {
+            bestDur = s.end - s.start;
+            bestIdx = i;
+          }
+        });
+        const firstIdx = bestIdx;
         const chosen = detected[firstIdx];
         if (chosen) {
           setActiveSectionIndex(firstIdx);

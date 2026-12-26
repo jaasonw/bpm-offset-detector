@@ -1,7 +1,5 @@
-// Loads the tempo-wasm package from /public/wasm at runtime (fetched, not
-// bundled by webpack) and wraps its `analyze` export. Served as static
-// files, not resolved through Next's module graph, so we hand-declare the
-// shape instead of importing the .d.ts wasm-pack generates alongside it.
+// Dispatches tempo-wasm calls to a dedicated Web Worker so analysis never
+// blocks the main UI thread.
 
 export interface TempoCandidate {
   bpm: number;
@@ -35,48 +33,74 @@ export interface AnalyzeOptions {
   subharmonicPreference?: boolean;
 }
 
-interface WasmExports {
-  default: (wasmUrl: string) => Promise<unknown>;
-  analyze: (samples: Float32Array, sampleRate: number, opts: unknown) => AnalyzeResult;
-  analyze_sections: (
-    samples: Float32Array,
-    sampleRate: number,
-    opts: unknown,
-  ) => TempoSectionOut[];
+interface PendingCall {
+  resolve: (value: unknown) => void;
+  reject: (reason: unknown) => void;
 }
 
-let modulePromise: Promise<WasmExports> | null = null;
+let worker: Worker | null = null;
+let nextId = 1;
+const pending = new Map<number, PendingCall>();
 
-// A non-literal specifier keeps tsc from trying (and failing) to resolve
-// this as a module on disk — it's a runtime-fetched static asset, not part
-// of the bundle graph.
-const wasmGlueUrl = "/wasm/tempo_wasm.js";
-
-function loadWasm(): Promise<WasmExports> {
-  if (!modulePromise) {
-    modulePromise = (async () => {
-      const mod = (await import(/* webpackIgnore: true */ wasmGlueUrl)) as WasmExports;
-      await mod.default("/wasm/tempo_wasm_bg.wasm");
-      return mod;
-    })();
+function getWorker(): Worker {
+  if (!worker) {
+    worker = new Worker(new URL("./tempo-worker.ts", import.meta.url), {
+      type: "module",
+    });
+    worker.onmessage = (
+      e: MessageEvent<{ id: number; ok: boolean; result?: unknown; error?: string }>,
+    ) => {
+      const entry = pending.get(e.data.id);
+      if (!entry) return;
+      pending.delete(e.data.id);
+      if (e.data.ok) {
+        entry.resolve(e.data.result);
+      } else {
+        entry.reject(new Error(e.data.error ?? "WASM worker error"));
+      }
+    };
+    worker.onerror = (err) => {
+      const error = new Error(err.message || "WASM worker failed");
+      for (const entry of pending.values()) entry.reject(error);
+      pending.clear();
+      worker?.terminate();
+      worker = null;
+    };
   }
-  return modulePromise;
+  return worker;
 }
 
-export async function analyzeAudio(
+function callWorker<T>(
+  cmd: "analyze" | "analyzeSections",
+  samples: Float32Array,
+  sampleRate: number,
+  opts: AnalyzeOptions,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, {
+      resolve: resolve as (v: unknown) => void,
+      reject,
+    });
+    // Pass a copy of the slice so the caller's Float32Array stays intact for
+    // WaveformView, and transfer that copy's buffer zero-copy to the worker.
+    const copy = new Float32Array(samples);
+    getWorker().postMessage({ id, cmd, samples: copy, sampleRate, opts }, [copy.buffer]);
+  });
+}
+
+export function analyzeAudio(
   samples: Float32Array,
   sampleRate: number,
   opts: AnalyzeOptions = {},
 ): Promise<AnalyzeResult> {
-  const mod = await loadWasm();
-  return mod.analyze(samples, sampleRate, opts);
+  return callWorker<AnalyzeResult>("analyze", samples, sampleRate, opts);
 }
 
-export async function analyzeSections(
+export function analyzeSections(
   samples: Float32Array,
   sampleRate: number,
   opts: AnalyzeOptions = {},
 ): Promise<TempoSectionOut[]> {
-  const mod = await loadWasm();
-  return mod.analyze_sections(samples, sampleRate, opts);
+  return callWorker<TempoSectionOut[]>("analyzeSections", samples, sampleRate, opts);
 }
