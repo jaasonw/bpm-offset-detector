@@ -28,6 +28,10 @@ pub(crate) struct GapData {
     /// Reusable onset-strength histogram, indexed by wrapped position.
     /// Must be at least as long as the largest interval ever passed in.
     histogram: Vec<f64>,
+    /// Reusable scratch buffers for sparse two-pointer window scoring (zero
+    /// per-call heap allocations in the interval scan hot loop).
+    entries: Vec<(usize, f64)>,
+    extended: Vec<(i64, f64)>,
 }
 
 impl GapData {
@@ -43,6 +47,8 @@ impl GapData {
             window_size,
             downsample,
             histogram: vec![0.0; buffer_size],
+            entries: Vec::new(),
+            extended: Vec::new(),
         }
     }
 
@@ -72,7 +78,8 @@ impl GapData {
         let half_window = self.window_size / 2;
         let mut area = 0.0;
 
-        let mut begin_onset = gap_pos as i64 - half_window as i64;
+        let orig_begin = gap_pos as i64 - half_window as i64;
+        let mut begin_onset = orig_begin;
         let mut end_onset = gap_pos as i64 + half_window as i64;
 
         if begin_onset < 0 {
@@ -93,7 +100,7 @@ impl GapData {
             end_onset = interval as i64;
         }
         for i in begin_onset..end_onset {
-            let window_index = (i - begin_onset) as usize;
+            let window_index = (i - orig_begin) as usize;
             area += self.histogram[i as usize] * self.window[window_index];
         }
 
@@ -108,25 +115,15 @@ impl GapData {
     /// variant (`GetConfidenceForInterval` in the reference).
     pub(crate) fn confidence_for_interval(&mut self, onsets: &[Onset], interval: usize) -> f64 {
         let reduced_interval = interval >> self.downsample;
-        self.histogram[..reduced_interval].fill(0.0);
-
-        let mut wrapped_pos = Vec::with_capacity(onsets.len());
+        if reduced_interval == 0 {
+            return 0.0;
+        }
+        self.entries.clear();
         for onset in onsets {
-            let pos = (onset.pos % interval) >> self.downsample;
-            wrapped_pos.push(pos);
-            self.histogram[pos] += 1.0;
+            let pos = ((onset.pos % interval) >> self.downsample).min(reduced_interval - 1);
+            self.entries.push((pos, 1.0));
         }
-
-        let mut highest = 0.0f64;
-        for &pos in &wrapped_pos {
-            let mut confidence = self.gap_confidence(pos, reduced_interval);
-            let offbeat_pos = (pos + reduced_interval / 2) % reduced_interval;
-            confidence += self.gap_confidence(offbeat_pos, reduced_interval) * 0.5;
-            if confidence > highest {
-                highest = confidence;
-            }
-        }
-        highest
+        self.best_sparse_confidence(reduced_interval)
     }
 
     /// Confidence that a candidate BPM (expressed as a fractional sample
@@ -161,15 +158,109 @@ impl GapData {
         interval_f: f64,
         weighted: bool,
     ) -> f64 {
-        let (interval, wrapped_pos) = self.fill_histogram(onsets, interval_f, weighted);
+        let interval = interval_f.round().max(1.0) as usize;
+        self.entries.clear();
+        for onset in onsets {
+            let pos = ((onset.pos as f64).rem_euclid(interval_f) as usize).min(interval - 1);
+            let w = if weighted { onset.strength } else { 1.0 };
+            self.entries.push((pos, w));
+        }
+        self.best_sparse_confidence(interval)
+    }
 
+    /// Evaluates `max_pos (gap_confidence(pos) + 0.5 * gap_confidence(pos + interval/2))`
+    /// directly on the sorted, coalesced sparse onset entries in `self.entries`,
+    /// avoiding O(interval) zero-fills and O(window_size) scans over empty bins.
+    fn best_sparse_confidence(&mut self, interval: usize) -> f64 {
+        if self.entries.is_empty() || interval == 0 {
+            return 0.0;
+        }
+        self.entries.sort_unstable_by_key(|&(p, _)| p);
+
+        // Coalesce duplicate wrapped positions in place.
+        let mut unique = 0usize;
+        for i in 1..self.entries.len() {
+            if self.entries[i].0 == self.entries[unique].0 {
+                self.entries[unique].1 += self.entries[i].1;
+            } else {
+                unique += 1;
+                self.entries[unique] = self.entries[i];
+            }
+        }
+        self.entries.truncate(unique + 1);
+
+        let half = (self.window_size / 2) as i64;
+        let iv = interval as i64;
+
+        // Build extended sorted list covering [-half, interval + half) so every
+        // window [q - half, q + half) is a single contiguous slice with no
+        // wraparound branches.
+        self.extended.clear();
+        let wrap_lo = interval.saturating_sub(self.window_size / 2);
+        let tail_start = self.entries.partition_point(|&(p, _)| p < wrap_lo);
+        for &(p, w) in &self.entries[tail_start..] {
+            self.extended.push((p as i64 - iv, w));
+        }
+        for &(p, w) in &self.entries {
+            self.extended.push((p as i64, w));
+        }
+        let head_end = self.entries.partition_point(|&(p, _)| (p as i64) < half);
+        for &(p, w) in &self.entries[..head_end] {
+            self.extended.push((p as i64 + iv, w));
+        }
+
+        let ext = &self.extended;
+        let win = &self.window;
+        let half_iv = interval / 2;
+
+        // Two-pointer scan for the beat term (entries are already sorted).
         let mut highest = 0.0f64;
-        for &pos in &wrapped_pos {
-            let mut confidence = self.gap_confidence(pos, interval);
-            let offbeat_pos = (pos + interval / 2) % interval;
-            confidence += self.gap_confidence(offbeat_pos, interval) * 0.5;
-            if confidence > highest {
-                highest = confidence;
+        let mut left = 0usize;
+        // Offbeat queries `(p + half_iv) % interval` form two sorted runs:
+        // first p < interval - half_iv (offbeat in [half_iv, interval)),
+        // then p >= interval - half_iv (offbeat in [0, half_iv)).
+        let mut off_left = ext.partition_point(|&(x, _)| x < half_iv as i64 - half);
+        let mut wrapped_off = false;
+
+        for &(p, _) in &self.entries {
+            let q = p as i64;
+            let lo = q - half;
+            let hi = q + half;
+            while left < ext.len() && ext[left].0 < lo {
+                left += 1;
+            }
+            let mut beat_area = 0.0;
+            let mut j = left;
+            while j < ext.len() && ext[j].0 < hi {
+                beat_area += ext[j].1 * win[(ext[j].0 - lo) as usize];
+                j += 1;
+            }
+
+            let off_p = p + half_iv;
+            let off_q = if off_p < interval {
+                off_p as i64
+            } else {
+                if !wrapped_off {
+                    wrapped_off = true;
+                    off_left = 0;
+                }
+                (off_p - interval) as i64
+            };
+            let olo = off_q - half;
+            let ohi = off_q + half;
+            while off_left < ext.len() && ext[off_left].0 < olo {
+                off_left += 1;
+            }
+            let mut off_area = 0.0;
+            let mut k = off_left;
+            while k < ext.len() && ext[k].0 < ohi {
+                off_area += ext[k].1 * win[(ext[k].0 - olo) as usize];
+                k += 1;
+            }
+
+            let conf = beat_area + off_area * 0.5;
+            if conf > highest {
+                highest = conf;
             }
         }
         highest
@@ -310,6 +401,33 @@ mod tests {
         assert!(
             confidence_correct > confidence_wrong,
             "correct={confidence_correct}, wrong={confidence_wrong}"
+        );
+    }
+
+    #[test]
+    fn sparse_confidence_matches_dense_gap_confidence() {
+        let onsets = click_train(12971, 60);
+        let mut gd = GapData::new(40000, 3);
+        let sparse = gd.confidence_for_interval(&onsets, 12971);
+        // Compute dense reference directly using gap_confidence.
+        let reduced = 12971usize >> 3;
+        gd.histogram[..reduced].fill(0.0);
+        let mut positions = Vec::new();
+        for o in &onsets {
+            let p = ((o.pos % 12971) >> 3).min(reduced - 1);
+            positions.push(p);
+            gd.histogram[p] += 1.0;
+        }
+        let dense = positions
+            .iter()
+            .map(|&p| {
+                gd.gap_confidence(p, reduced)
+                    + gd.gap_confidence((p + reduced / 2) % reduced, reduced) * 0.5
+            })
+            .fold(0.0f64, f64::max);
+        assert!(
+            (sparse - dense).abs() < 1e-9,
+            "sparse={sparse} dense={dense}"
         );
     }
 

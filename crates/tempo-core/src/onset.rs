@@ -16,7 +16,7 @@
 //! decides whether real music yields hundreds of onsets or almost none.
 
 use crate::Onset;
-use rustfft::num_complex::Complex64;
+use rustfft::num_complex::Complex32;
 use rustfft::FftPlanner;
 
 const WINDOW_SIZE: usize = 1024;
@@ -81,48 +81,48 @@ pub(crate) fn find_onsets(samples: &[f32], sample_rate: u32) -> Vec<Onset> {
 }
 
 /// Computes the complex-domain onset detection function, one value per hop.
+///
+/// Uses unit-phasor algebra (`predicted = z_{n-1} * u_{n-1} * conj(u_{n-2})`)
+/// in `f32` with preallocated buffers so each frame requires zero heap
+/// allocations and zero transcendental (`atan2`/`sin`/`cos`) calls.
 fn onset_detection_function(samples: &[f32]) -> Vec<f64> {
     let num_frames = samples.len();
     if num_frames < WINDOW_SIZE {
         return Vec::new();
     }
 
-    let mut planner = FftPlanner::new();
+    let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(WINDOW_SIZE);
 
-    let mut window = vec![0.0f64; WINDOW_SIZE];
+    let mut window = [0.0f32; WINDOW_SIZE];
     hann_window(&mut window);
 
     let num_bins = WINDOW_SIZE / 2 + 1;
-    let mut prev_mag = vec![0.0f64; num_bins];
-    let mut prev_phase = vec![0.0f64; num_bins];
-    let mut prev_prev_phase = vec![0.0f64; num_bins];
+    let mut buffer = vec![Complex32::new(0.0, 0.0); WINDOW_SIZE];
+    let mut scratch = vec![Complex32::new(0.0, 0.0); fft.get_inplace_scratch_len()];
+    let mut prev_z = vec![Complex32::new(0.0, 0.0); num_bins];
+    let mut prev_u = vec![Complex32::new(1.0, 0.0); num_bins];
+    let mut prev_prev_u = vec![Complex32::new(1.0, 0.0); num_bins];
 
-    let mut odf = Vec::new();
+    let total_hops = (num_frames - WINDOW_SIZE) / HOP_SIZE + 1;
+    let mut odf = Vec::with_capacity(total_hops);
     let mut pos = 0usize;
     let mut frame_index = 0usize;
     while pos + WINDOW_SIZE <= num_frames {
-        let mut buffer: Vec<Complex64> = (0..WINDOW_SIZE)
-            .map(|i| Complex64::new(samples[pos + i] as f64 * window[i], 0.0))
-            .collect();
-        fft.process(&mut buffer);
-
-        let mut mag = vec![0.0f64; num_bins];
-        let mut phase = vec![0.0f64; num_bins];
-        for k in 0..num_bins {
-            mag[k] = buffer[k].norm();
-            phase[k] = buffer[k].arg();
+        let slice = &samples[pos..pos + WINDOW_SIZE];
+        for (dst, (&s, &w)) in buffer.iter_mut().zip(slice.iter().zip(window.iter())) {
+            *dst = Complex32::new(s * w, 0.0);
         }
+        fft.process_with_scratch(&mut buffer, &mut scratch);
 
         // Need two prior frames (n-1, n-2) to linearly extrapolate phase,
         // so the first two frames contribute no ODF value.
         let value = if frame_index >= 2 {
             let mut sum = 0.0f64;
             for k in 0..num_bins {
-                let predicted_phase = 2.0 * prev_phase[k] - prev_prev_phase[k];
-                let predicted = Complex64::from_polar(prev_mag[k], predicted_phase);
-                let actual = Complex64::from_polar(mag[k], phase[k]);
-                sum += (actual - predicted).norm();
+                let predicted = prev_z[k] * prev_u[k] * prev_prev_u[k].conj();
+                let diff = buffer[k] - predicted;
+                sum += (diff.re * diff.re + diff.im * diff.im).sqrt() as f64;
             }
             sum
         } else {
@@ -130,10 +130,19 @@ fn onset_detection_function(samples: &[f32]) -> Vec<f64> {
         };
         odf.push(value);
 
-        // Shift frame history: this frame becomes "n-1" and the old "n-1"
-        // becomes "n-2" for the next iteration.
-        prev_prev_phase = std::mem::replace(&mut prev_phase, phase);
-        prev_mag = mag;
+        // Shift frame history in-place with zero allocations.
+        std::mem::swap(&mut prev_prev_u, &mut prev_u);
+        for k in 0..num_bins {
+            let z = buffer[k];
+            prev_z[k] = z;
+            let norm_sq = z.re * z.re + z.im * z.im;
+            prev_u[k] = if norm_sq > 1e-24 {
+                let inv = norm_sq.sqrt().recip();
+                Complex32::new(z.re * inv, z.im * inv)
+            } else {
+                Complex32::new(1.0, 0.0)
+            };
+        }
 
         pos += HOP_SIZE;
         frame_index += 1;
@@ -142,10 +151,10 @@ fn onset_detection_function(samples: &[f32]) -> Vec<f64> {
     odf
 }
 
-fn hann_window(out: &mut [f64]) {
+fn hann_window(out: &mut [f32]) {
     let n = out.len();
     for (i, v) in out.iter_mut().enumerate() {
-        *v = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos();
+        *v = (0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos()) as f32;
     }
 }
 
@@ -210,13 +219,18 @@ fn pick_peaks(odf: &[f64], sample_rate: u32) -> Vec<Onset> {
 }
 
 fn median(values: &[f64]) -> f64 {
-    let mut sorted: Vec<f64> = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let mid = sorted.len() / 2;
-    if sorted.len().is_multiple_of(2) {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
+    // Window is at most THRESHOLD_WINDOW_PRE + THRESHOLD_WINDOW_POST + 1 = 7,
+    // so sort on the stack with zero heap allocations.
+    let n = values.len();
+    let mut buf = [0.0f64; THRESHOLD_WINDOW_PRE + THRESHOLD_WINDOW_POST + 1];
+    buf[..n].copy_from_slice(values);
+    let slice = &mut buf[..n];
+    slice.sort_by(|a, b| a.total_cmp(b));
+    let mid = n / 2;
+    if n.is_multiple_of(2) {
+        (slice[mid - 1] + slice[mid]) / 2.0
     } else {
-        sorted[mid]
+        slice[mid]
     }
 }
 
