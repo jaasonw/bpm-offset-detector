@@ -166,7 +166,8 @@ export default function WaveformView({
   const [width, setWidth] = useState(0);
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
-  const [volume, setVolume] = useState(() => savedOr("volume", 1));
+  const [musicVolume, setMusicVolume] = useState(() => savedOr("musicVolume", 1));
+  const [clickVolume, setClickVolume] = useState(() => savedOr("clickVolume", 1));
   const [detailSpan, setDetailSpan] = useState(() =>
     Math.min(DEFAULT_DETAIL_SPAN_S, maxSpan),
   );
@@ -266,8 +267,12 @@ export default function WaveformView({
   }, [player]);
 
   useEffect(() => {
-    player.setVolume(volume);
-  }, [player, volume]);
+    player.setMusicVolume(musicVolume);
+  }, [player, musicVolume]);
+
+  useEffect(() => {
+    player.setClickVolume(clickVolume);
+  }, [player, clickVolume]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -583,22 +588,41 @@ export default function WaveformView({
             {formatTime(playhead)} / {formatTime(duration)}
           </span>
           <div className="flex items-center gap-1.5">
-            <Label htmlFor="waveform-volume" className="text-xs font-normal">
-              Volume
+            <Label htmlFor="waveform-music-volume" className="text-xs font-normal">
+              Music
             </Label>
             <input
-              id="waveform-volume"
+              id="waveform-music-volume"
               type="range"
               min={0}
               max={1}
               step={0.01}
-              value={volume}
+              value={musicVolume}
               onChange={(e) => {
                 const v = Number(e.target.value);
-                setVolume(v);
-                persistOption("volume", v);
+                setMusicVolume(v);
+                persistOption("musicVolume", v);
               }}
-              className="h-1 w-24 cursor-pointer appearance-none rounded-full bg-border accent-foreground"
+              className="h-1 w-20 cursor-pointer appearance-none rounded-full bg-border accent-foreground"
+            />
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Label htmlFor="waveform-click-volume" className="text-xs font-normal">
+              Metronome
+            </Label>
+            <input
+              id="waveform-click-volume"
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={clickVolume}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setClickVolume(v);
+                persistOption("clickVolume", v);
+              }}
+              className="h-1 w-20 cursor-pointer appearance-none rounded-full bg-border accent-foreground"
             />
           </div>
         </div>

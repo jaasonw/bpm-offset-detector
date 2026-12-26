@@ -19,10 +19,10 @@ export class BeatPlayer {
   private ctx: AudioContext | null = null;
   private buffer: AudioBuffer | null = null;
   private source: AudioBufferSourceNode | null = null;
-  /** Master gain. Both the music and the metronome route through it, so the
-   *  slider moves them together and their relative balance never changes. */
-  private outputGain: GainNode | null = null;
-  private volume = 1;
+  private musicGain: GainNode | null = null;
+  private clickGain: GainNode | null = null;
+  private musicVolume = 1;
+  private clickVolume = 1;
   private timer: ReturnType<typeof setInterval> | null = null;
 
   private pendingSamples: { samples: Float32Array; sampleRate: number } | null = null;
@@ -81,26 +81,38 @@ export class BeatPlayer {
     return Math.min(t, this.duration);
   }
 
-  /** Output volume for music and metronome alike, 0..1. Takes effect
-   *  immediately, mid-playback. */
-  setVolume(volume: number) {
-    this.volume = Math.max(0, Math.min(1, volume));
-    if (this.outputGain && this.ctx) {
-      // Short ramp rather than a step: an instant gain change on a running
-      // buffer is an audible zipper click.
-      this.outputGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.01);
+  /** Music playback volume, 0..1. Takes effect immediately, mid-playback. */
+  setMusicVolume(volume: number) {
+    this.musicVolume = Math.max(0, Math.min(1, volume));
+    if (this.musicGain && this.ctx) {
+      this.musicGain.gain.setTargetAtTime(this.musicVolume, this.ctx.currentTime, 0.01);
     }
   }
 
-  /** Lazily built so the whole graph is created inside the first user gesture,
-   *  alongside the AudioContext itself. */
-  private output(ctx: AudioContext): GainNode {
-    if (!this.outputGain) {
-      this.outputGain = ctx.createGain();
-      this.outputGain.gain.value = this.volume;
-      this.outputGain.connect(ctx.destination);
+  /** Metronome click volume, 0..1. Takes effect immediately, mid-playback. */
+  setClickVolume(volume: number) {
+    this.clickVolume = Math.max(0, Math.min(1, volume));
+    if (this.clickGain && this.ctx) {
+      this.clickGain.gain.setTargetAtTime(this.clickVolume, this.ctx.currentTime, 0.01);
     }
-    return this.outputGain;
+  }
+
+  private musicOutput(ctx: AudioContext): GainNode {
+    if (!this.musicGain) {
+      this.musicGain = ctx.createGain();
+      this.musicGain.gain.value = this.musicVolume;
+      this.musicGain.connect(ctx.destination);
+    }
+    return this.musicGain;
+  }
+
+  private clickOutput(ctx: AudioContext): GainNode {
+    if (!this.clickGain) {
+      this.clickGain = ctx.createGain();
+      this.clickGain.gain.value = this.clickVolume;
+      this.clickGain.connect(ctx.destination);
+    }
+    return this.clickGain;
   }
 
   setGrid(bpm: number, offset: number) {
@@ -170,8 +182,10 @@ export class BeatPlayer {
     this.playing = false;
     this.buffer = null;
     this.pendingSamples = null;
-    this.outputGain?.disconnect();
-    this.outputGain = null;
+    this.musicGain?.disconnect();
+    this.musicGain = null;
+    this.clickGain?.disconnect();
+    this.clickGain = null;
     const ctx = this.ctx;
     this.ctx = null;
     void ctx?.close().catch(() => {
@@ -184,7 +198,7 @@ export class BeatPlayer {
     if (!ctx || !this.buffer) return;
     const src = ctx.createBufferSource();
     src.buffer = this.buffer;
-    src.connect(this.output(ctx));
+    src.connect(this.musicOutput(ctx));
     src.onended = () => {
       // Only a natural end should reset transport state; stopSource() detaches
       // this handler first so seeks and pauses don't trip it.
@@ -262,7 +276,7 @@ export class BeatPlayer {
     gain.gain.setValueAtTime(0.0001, when);
     gain.gain.exponentialRampToValueAtTime(CLICK_PEAK_GAIN, when + 0.001);
     gain.gain.exponentialRampToValueAtTime(0.0001, when + CLICK_DURATION_S);
-    osc.connect(gain).connect(this.output(ctx));
+    osc.connect(gain).connect(this.clickOutput(ctx));
     osc.start(when);
     osc.stop(when + CLICK_DURATION_S + 0.01);
   }

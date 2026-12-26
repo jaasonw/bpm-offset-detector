@@ -6,7 +6,8 @@ const STORAGE_KEY = "tempo-detector-options";
 export interface SavedOptions {
   minBpm: number;
   maxBpm: number;
-  volume: number;
+  musicVolume: number;
+  clickVolume: number;
 }
 
 export function loadSavedOptions(): Partial<SavedOptions> {
