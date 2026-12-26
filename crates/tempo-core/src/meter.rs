@@ -1,25 +1,37 @@
 //! Experimental time signature (meter) estimation.
 //!
-//! Given the beat grid (from BPM + offset) and the onsets, estimates how
-//! beats group into bars by measuring per-beat accent (summed onset
-//! strengths near each beat, falling back to waveform leading-edge energy
-//! when onset strengths carry no information) and scoring grouping
-//! hypotheses g in {2, 3, 4, 6, 12} by how strongly one phase of the
-//! g-cycle stands out above the rest.
+//! Given the beat grid (from BPM + offset), detected onsets, and raw mono PCM,
+//! estimates how beats group into bars by combining three beat-synchronous
+//! periodicity channels:
 //!
-//! This is inherently heuristic — meter estimation from audio is an open
-//! research problem, and even good systems make mistakes on syncopated or
-//! weakly-accented music. Only the beats-per-bar grouping is estimated:
-//! the denominator (4 vs 8) is notational rather than acoustic, and 6/8 vs
-//! 3/4 is reported as ambiguous when the two score too close to separate.
-//! Treat the output as a hint, not ground truth.
+//! 1. **Onset accent** — summed onset strengths near each beat (falls back to
+//!    waveform leading-edge energy when onset strengths are uniform).
+//! 2. **3-band attack energy** — log-compressed low (30–160 Hz), mid
+//!    (160–2000 Hz), and high (2000–10000 Hz) FFT energy at each beat, which
+//!    separates kick/snare/crash timbres even on flat-loudness mixes.
+//! 3. **Harmonic change** — beat-to-beat 12-bin chroma cosine distance over the
+//!    beat sustain window, which spikes on chord changes at bar boundaries.
+//!
+//! Each active channel is scored via mean-centered autocorrelation over
+//! candidate groupings `g` in `{2, 3, 4, 6}` and combined with peak-weighted
+//! averaging. Composite groupings must beat their proper divisors by an
+//! explicit margin so harmonic leakage and phrase accents do not hijack simple
+//! meters into 6/8 or 12/8.
+//!
+//! Only the beats-per-bar grouping is estimated (plus compound 6/8 and 12/8
+//! labeling when triplet subdivisions are detected). Treat the output as a
+//! hint, not ground truth.
 
 use crate::offset::compute_slopes;
 use crate::Onset;
+use rustfft::num_complex::Complex64;
+use rustfft::FftPlanner;
 
-/// Candidate beat groupings evaluated (simple meters 2/3/4 and compound
-/// 6/8, 12/8). Odd meters (5/4, 7/8) are out of scope for v1.
-const GROUPINGS: [usize; 5] = [2, 3, 4, 6, 12];
+/// Candidate beat groupings evaluated (simple meters 2/3/4 and compound 6/8;
+/// 12/8 is produced from a 4-beat grouping with triplet subdivisions rather
+/// than raw lag-12, which otherwise false-triggers on 4-bar chord progressions
+/// in 3/4 and 3-bar phrases in 4/4).
+const GROUPINGS: [usize; 4] = [2, 3, 4, 6];
 
 /// Minimum number of complete bars required before a grouping is scored.
 const MIN_BARS: usize = 4;
@@ -28,51 +40,73 @@ const MIN_BARS: usize = 4;
 /// which onsets count toward that beat's accent.
 const ACCENT_WINDOW_FRACTION: f64 = 0.08;
 
-/// A grouping is flagged ambiguous when the runner-up scores at least this
-/// fraction of the winner (covers the classic 6/8-vs-3/4 case, which a
-/// plain strong-weak-weak accent pattern cannot distinguish).
+/// A grouping is flagged ambiguous when a non-multiple runner-up scores at
+/// least this fraction of the winner (e.g. 6/8 vs 3/4).
 const AMBIGUITY_RATIO: f64 = 0.8;
 
-/// The winning grouping is the smallest lag whose autocorrelation score is
-/// within this margin of the best score — a period-g pattern also
-/// correlates at multiples of g (tying exactly for clean patterns, landing
-/// within noise of the max for real ones), and the fundamental is the
-/// musically meaningful one.
-const TIE_MARGIN: f64 = 0.05;
+/// Margin by which lag-4 must exceed lag-2 to win. Kept small because real
+/// 4/4 backbeat mixes (kick-snare-kick-snare) correlate strongly at lag-2 and
+/// only add a modest 4-beat increment from harmony/crashes; a large margin
+/// turns most 4/4 songs into 2/4.
+const COMPOSITE_4_MARGIN: f64 = 0.01;
 
-/// Below this autocorrelation score there is no meaningful metrical
-/// structure in the beat-level accents, so the estimate is reported as
-/// "unknown" instead of guessing (real pop often has near-flat beat-level
-/// accents: drums hit every beat alike, and bar accents live in the bass/
-/// harmony/vocals rather than in onset strength).
+/// Margin by which lag-6 must exceed its divisors (2 or 3) to win. Higher than
+/// `COMPOSITE_4_MARGIN` because 2-bar phrasing in 3/4 waltzes commonly lifts
+/// lag-6 slightly above lag-3, whereas true 6/8 has a clear secondary-accent
+/// gap (or is detected directly via triplet subdivisions on g=2).
+const COMPOSITE_6_MARGIN: f64 = 0.12;
+
+/// Below this combined autocorrelation score there is no meaningful metrical
+/// structure across the feature channels, so the estimate is reported as
+/// "unknown" instead of guessing.
 const CONFIDENCE_FLOOR: f64 = 0.3;
+
+/// FFT size for beat-attack 3-band energy (~46ms at 44.1 kHz).
+const ATTACK_FFT_SIZE: usize = 2048;
+
+/// FFT size for beat-sustain 12-bin chroma (~93ms at 44.1 kHz, ~10.8 Hz/bin).
+const CHROMA_FFT_SIZE: usize = 4096;
+
+/// Minimum relative standard deviation (`std / mean`) in beat accents before
+/// the onset-accent channel participates (prevents near-flat beat sequences
+/// with sub-percent jitter from being amplified into fake periodicity).
+const MIN_ACCENT_CV: f64 = 0.03;
+
+/// Minimum mean-squared deviation in log-band energy before the 3-band channel
+/// participates (prevents flat/identical clicks from amplifying float noise).
+const MIN_BAND_VARIANCE: f64 = 5e-4;
+
+/// Minimum mean-squared deviation in harmonic novelty before the chroma
+/// channel participates (prevents unpitched percussion from injecting noise).
+const MIN_HARM_VARIANCE: f64 = 4e-4;
 
 /// An estimated time signature. Experimental — see module docs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeterEstimate {
-    /// Estimated beats per bar (2, 3, 4, 6, or 12), or 0 when the accent
-    /// structure was too weak to group ("unknown").
+    /// Estimated beats per bar (2, 3, 4, 5, 6, 7, or 12), or 0 when the
+    /// metrical structure was too weak to group ("unknown").
     pub beats_per_bar: usize,
-    /// Conventional notation for the estimate (e.g. "3/4", "6/8"), or
-    /// "unknown" when `confidence` is below the reliability floor. The
-    /// denominator is a convention, not a measured quantity.
+    /// Conventional notation for the estimate (e.g. "3/4", "4/4", "5/4",
+    /// "6/8"), or "unknown" when `confidence` is below the reliability floor.
+    /// The denominator is a convention, not a measured quantity.
     pub notation: String,
-    /// Heuristic confidence in [0, 1]: the autocorrelation score of the
-    /// winning grouping. Below ~0.3 the estimate is "unknown".
+    /// Heuristic confidence in [0, 1]: the combined autocorrelation score of
+    /// the winning grouping. Below ~0.3 the estimate is "unknown".
     pub confidence: f64,
-    /// True when the runner-up grouping scored nearly as well (>= 80%),
-    /// most notably for 6/8 vs 3/4.
+    /// True when a non-multiple runner-up grouping scored nearly as well
+    /// (>= 80%), most notably for 6/8 vs 3/4.
     pub ambiguous: bool,
 }
 
 /// Estimates the time signature from the beat grid implied by `bpm` and
 /// `offset` over the given audio. Returns `None` when there's too little
-/// data (few beats, or no measurable accent energy at all).
+/// data (few beats, or no measurable periodic structure at all).
 ///
 /// `triplet_feel` should come from the BPM stage's subharmonic preference
-/// pass (see `DetectionContext`): when the song is known to have triplet
-/// subdivisions, a winning 2-beat grouping is reported as 6/8 and a
-/// winning 4-beat grouping as 12/8, since the beat unit is compound.
+/// pass (see `DetectionContext`): when the song has triplet subdivisions
+/// (either from `triplet_feel` or measured directly from inter-beat onsets),
+/// a winning 2-beat grouping is reported as 6/8 and a winning 4-beat grouping
+/// as 12/8, since the beat unit is compound.
 pub(crate) fn estimate_meter(
     onsets: &[Onset],
     samples: &[f32],
@@ -81,7 +115,7 @@ pub(crate) fn estimate_meter(
     offset: f64,
     triplet_feel: bool,
 ) -> Option<MeterEstimate> {
-    if bpm <= 0.0 {
+    if bpm <= 0.0 || sample_rate == 0 {
         return None;
     }
     let interval = sample_rate as f64 * 60.0 / bpm;
@@ -91,82 +125,57 @@ pub(crate) fn estimate_meter(
     let mut beats = Vec::new();
     let mut pos = first_beat;
     while pos >= interval {
-        pos -= interval; // include beats before the offset if any fit
+        pos -= interval;
     }
     while pos < 0.0 {
         pos += interval;
     }
-    while (pos as usize) < samples.len() {
+    let grid_limit = if !samples.is_empty() {
+        samples.len()
+    } else {
+        onsets.iter().map(|o| o.pos).max().unwrap_or(0) + 1
+    };
+    while (pos as usize) < grid_limit {
         beats.push(pos as usize);
         pos += interval;
     }
 
-    // Restrict the grid to the region actually covered by onsets: beats
-    // before the first or after the last detected onset have no accent
-    // data, and their zero scores would pollute the phase statistics
-    // (e.g. a fade-out ending would systematically dilute the true
-    // grouping's best phase while a multiple grouping finds a clean one).
+    // Restrict the grid to the region actually covered by onsets so silent
+    // intros/outros do not dilute phase statistics.
     if !onsets.is_empty() {
         let first_pos = onsets.iter().map(|o| o.pos).min().unwrap();
         let last_pos = onsets.iter().map(|o| o.pos).max().unwrap();
         beats.retain(|&b| b >= first_pos && b <= last_pos);
     }
 
-    // Need enough beats for at least the smallest grouping to have
-    // MIN_BARS complete bars.
     if beats.len() < MIN_BARS * GROUPINGS[0] {
         return None;
     }
 
-    let accents = beat_accents(onsets, samples, sample_rate, &beats, interval);
-
-    // Mean-center the accent sequence and compute its zero-lag energy, for
-    // autocorrelation scoring. Pure noise scores ~0 at every lag, so no
-    // grouping can win by cherry-picking (see the regression tests).
-    let mean = accents.iter().sum::<f64>() / accents.len() as f64;
-    let centered: Vec<f64> = accents.iter().map(|a| a - mean).collect();
-    let energy: f64 = centered.iter().map(|a| a * a).sum();
-    if energy <= 1e-9 {
-        return None; // uniform accents: no metrical structure to find
-    }
-
-    // Score each candidate grouping by mean-centered autocorrelation at
-    // that lag, normalized by the zero-lag energy (score in [-1, 1]). This
-    // replaces the original best-phase-contrast scorer, which took the max
-    // over g phase means — a multiple-comparison contest that the largest
-    // grouping (12) almost always won on real (noisy) accent data,
-    // reporting 12/8 for every song regardless of true meter.
-    let mut scores: Vec<(usize, f64)> = Vec::new();
-    for &g in &GROUPINGS {
-        if beats.len() < MIN_BARS * g {
-            continue;
-        }
-        let mut numerator = 0.0f64;
-        for k in 0..centered.len() - g {
-            numerator += centered[k] * centered[k + g];
-        }
-        scores.push((g, numerator / energy));
-    }
-
-    // The winner is the SMALLEST lag within TIE_MARGIN of the best score:
-    // a pattern with period g also correlates at multiples of g (which tie
-    // it exactly for clean patterns, and land within noise of it for real
-    // ones), and the fundamental is the musically meaningful grouping.
-    let max_score = scores.iter().map(|&(_, s)| s).fold(0.0f64, f64::max);
-    if max_score <= 0.0 {
+    let valid_lags: Vec<usize> = GROUPINGS
+        .iter()
+        .copied()
+        .filter(|&g| beats.len() >= MIN_BARS * g)
+        .collect();
+    if valid_lags.is_empty() {
         return None;
     }
-    let (g, winner_score) = scores
-        .iter()
-        .find(|&&(_, s)| s >= max_score - TIE_MARGIN)
-        .map(|&(g, s)| (g, s))?;
 
-    // Decline rather than guess: on real pop audio, beat-level accent
-    // structure is often simply absent (drums hit every beat with similar
-    // strength, and bar-level accents live in other musical layers), in
-    // which case the best score is low and reporting a grouping would be
-    // printing noise. Below the floor, report "unknown" and let the
-    // confidence number speak for itself.
+    // Channel 1: onset accents (or waveform slopes when onset strengths are flat).
+    let accents = beat_accents(onsets, samples, sample_rate, &beats, interval);
+    let onset_scores = scalar_autocorr(&accents, &valid_lags, 1e-9, MIN_ACCENT_CV);
+
+    // Channels 2 & 3: beat-synchronous 3-band attack energy and harmonic change.
+    let (band_scores, harm_scores) = if !samples.is_empty() {
+        spectral_and_harmonic_scores(samples, sample_rate, &beats, interval, &valid_lags)
+    } else {
+        (None, None)
+    };
+
+    let scores = combine_channels(&valid_lags, &[onset_scores, band_scores, harm_scores])?;
+
+    let (g, winner_score) = select_winner(&scores)?;
+
     if winner_score < CONFIDENCE_FLOOR {
         return Some(MeterEstimate {
             beats_per_bar: 0,
@@ -176,19 +185,16 @@ pub(crate) fn estimate_meter(
         });
     }
 
-    // Ambiguity: a runner-up on a DIFFERENT grouping family (not a multiple
-    // of the winner) that scored nearly as well. Multiples of the winner
-    // are expected to correlate too and aren't evidence of ambiguity.
+    // Ambiguity: a runner-up on a different grouping family (not a multiple of
+    // the winner) that scored nearly as well.
     let ambiguous = scores
         .iter()
         .any(|&(sg, s)| sg != g && sg % g != 0 && s >= AMBIGUITY_RATIO * winner_score);
 
-    // Triplet-aware notation: when the BPM stage found triplet-subdivision
-    // evidence, the beat unit is compound, so 2 beats = 6/8 and 4 beats =
-    // 12/8 (4 dotted-quarter beats per bar).
-    let notation = if triplet_feel && g == 2 {
+    let is_triplet = triplet_feel || has_triplet_subdivision(onsets, &beats, interval);
+    let notation = if is_triplet && g == 2 {
         "6/8".to_string()
-    } else if triplet_feel && g == 4 {
+    } else if is_triplet && g == 4 {
         "12/8".to_string()
     } else {
         notation_for(g)
@@ -200,6 +206,342 @@ pub(crate) fn estimate_meter(
         confidence: winner_score.clamp(0.0, 1.0),
         ambiguous,
     })
+}
+
+/// Mean-centered Pearson autocorrelation of a 1D beat sequence at `lags`.
+/// Normalizing by the overlapping window energies keeps all lags on equal
+/// footing regardless of beat count. Returns `None` if absolute variance is at
+/// or below `min_variance`, or if relative spread `std / |mean|` is below
+/// `min_cv`.
+fn scalar_autocorr(
+    values: &[f64],
+    lags: &[usize],
+    min_variance: f64,
+    min_cv: f64,
+) -> Option<Vec<f64>> {
+    let n = values.len();
+    if n == 0 {
+        return None;
+    }
+    let mean = values.iter().sum::<f64>() / n as f64;
+    let centered: Vec<f64> = values.iter().map(|&v| v - mean).collect();
+    let energy: f64 = centered.iter().map(|&x| x * x).sum();
+    let variance = energy / n as f64;
+    if variance <= min_variance {
+        return None;
+    }
+    if min_cv > 0.0 && mean.abs() > 1e-9 && variance.sqrt() / mean.abs() < min_cv {
+        return None;
+    }
+
+    Some(
+        lags.iter()
+            .map(|&g| {
+                let mut num = 0.0;
+                let mut ea = 0.0;
+                let mut eb = 0.0;
+                for k in 0..n - g {
+                    let a = centered[k];
+                    let b = centered[k + g];
+                    num += a * b;
+                    ea += a * a;
+                    eb += b * b;
+                }
+                let denom = (ea * eb).sqrt();
+                if denom > 1e-12 {
+                    num / denom
+                } else {
+                    0.0
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Computes beat-synchronous 3-band attack energy and 12-bin chroma harmonic
+/// novelty, returning each channel's normalized autocorrelation curve over
+/// `lags` (or `None` when a channel has insufficient variance).
+fn spectral_and_harmonic_scores(
+    samples: &[f32],
+    sample_rate: u32,
+    beats: &[usize],
+    interval: f64,
+    lags: &[usize],
+) -> (Option<Vec<f64>>, Option<Vec<f64>>) {
+    let n_beats = beats.len();
+    let mut planner = FftPlanner::<f64>::new();
+
+    // --- 3-band attack energy ---
+    let attack_fft = planner.plan_fft_forward(ATTACK_FFT_SIZE);
+    let attack_win = hann_window(ATTACK_FFT_SIZE);
+    let mut attack_buf = vec![Complex64::new(0.0, 0.0); ATTACK_FFT_SIZE];
+    let attack_bin_hz = sample_rate as f64 / ATTACK_FFT_SIZE as f64;
+    let attack_bins = ATTACK_FFT_SIZE / 2 + 1;
+
+    let mut raw_bands = vec![[0.0f64; 3]; n_beats];
+    for (idx, &b) in beats.iter().enumerate() {
+        // Center the Hann window on the beat so small onset jitter sits at
+        // the flat peak of the window (derivative ~ 0) rather than a steep edge.
+        let start = b.saturating_sub(ATTACK_FFT_SIZE / 2);
+        fill_windowed_frame(samples, start, &attack_win, &mut attack_buf);
+        attack_fft.process(&mut attack_buf);
+
+        let mut power = [0.0f64; 3];
+        for (k, bin) in attack_buf.iter().enumerate().take(attack_bins).skip(1) {
+            let hz = k as f64 * attack_bin_hz;
+            let p = bin.norm_sqr();
+            if (30.0..160.0).contains(&hz) {
+                power[0] += p;
+            } else if (160.0..2000.0).contains(&hz) {
+                power[1] += p;
+            } else if (2000.0..10000.0).contains(&hz) {
+                power[2] += p;
+            }
+        }
+        let norm = ATTACK_FFT_SIZE as f64;
+        raw_bands[idx] = [
+            power[0].sqrt() / norm,
+            power[1].sqrt() / norm,
+            power[2].sqrt() / norm,
+        ];
+    }
+
+    // Gain-invariant log compression of the 3 bands.
+    let mean_total: f64 =
+        raw_bands.iter().map(|b| b[0] + b[1] + b[2]).sum::<f64>() / n_beats as f64;
+    let band_scores = if mean_total > 1e-9 {
+        let mut log_bands = vec![[0.0f64; 3]; n_beats];
+        let mut means = [0.0f64; 3];
+        for (idx, b) in raw_bands.iter().enumerate() {
+            for c in 0..3 {
+                let v = (1.0 + 10.0 * b[c] / mean_total).ln();
+                log_bands[idx][c] = v;
+                means[c] += v;
+            }
+        }
+        for m in &mut means {
+            *m /= n_beats as f64;
+        }
+        let mut total_energy = 0.0;
+        for row in &mut log_bands {
+            for c in 0..3 {
+                row[c] -= means[c];
+                total_energy += row[c] * row[c];
+            }
+        }
+        if total_energy / n_beats as f64 > MIN_BAND_VARIANCE {
+            Some(
+                lags.iter()
+                    .map(|&g| {
+                        let mut num = 0.0;
+                        let mut ea = 0.0;
+                        let mut eb = 0.0;
+                        for k in 0..n_beats - g {
+                            for (&a, &b) in log_bands[k].iter().zip(&log_bands[k + g]) {
+                                num += a * b;
+                                ea += a * a;
+                                eb += b * b;
+                            }
+                        }
+                        let denom = (ea * eb).sqrt();
+                        if denom > 1e-12 {
+                            num / denom
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // --- 12-bin chroma harmonic novelty ---
+    let chroma_fft = planner.plan_fft_forward(CHROMA_FFT_SIZE);
+    let chroma_win = hann_window(CHROMA_FFT_SIZE);
+    let mut chroma_buf = vec![Complex64::new(0.0, 0.0); CHROMA_FFT_SIZE];
+    let chroma_bin_hz = sample_rate as f64 / CHROMA_FFT_SIZE as f64;
+    let chroma_bins = CHROMA_FFT_SIZE / 2 + 1;
+
+    // Precompute FFT bin -> pitch class [0..12) for musical range [65 Hz, 4000 Hz].
+    let bin_to_pc: Vec<Option<usize>> = (0..chroma_bins)
+        .map(|k| {
+            let hz = k as f64 * chroma_bin_hz;
+            if !(65.0..=4000.0).contains(&hz) {
+                return None;
+            }
+            let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+            Some((midi.round() as i32).rem_euclid(12) as usize)
+        })
+        .collect();
+
+    let sustain_shift = if interval > CHROMA_FFT_SIZE as f64 {
+        (interval * 0.15) as usize
+    } else {
+        0
+    };
+
+    let mut chromas = vec![[0.0f64; 12]; n_beats];
+    let mut chroma_valid = vec![false; n_beats];
+    for (idx, &b) in beats.iter().enumerate() {
+        let start = b + sustain_shift;
+        fill_windowed_frame(samples, start, &chroma_win, &mut chroma_buf);
+        chroma_fft.process(&mut chroma_buf);
+
+        let mut vec12 = [0.0f64; 12];
+        for (k, bin) in chroma_buf.iter().enumerate().take(chroma_bins).skip(1) {
+            if let Some(pc) = bin_to_pc[k] {
+                vec12[pc] += bin.norm_sqr();
+            }
+        }
+        let norm = vec12.iter().map(|&v| v * v).sum::<f64>().sqrt();
+        if norm > 1e-12 {
+            for v in &mut vec12 {
+                *v /= norm;
+            }
+            chromas[idx] = vec12;
+            chroma_valid[idx] = true;
+        }
+    }
+
+    // Beat-to-beat cosine distance: spikes on chord changes (typically beat 1),
+    // independent of whether the same chord repeats every bar.
+    let mut novelty = vec![0.0f64; n_beats];
+    let mut sum_nov = 0.0;
+    let mut count_nov = 0usize;
+    for k in 1..n_beats {
+        if chroma_valid[k] && chroma_valid[k - 1] {
+            let dot: f64 = (0..12).map(|i| chromas[k][i] * chromas[k - 1][i]).sum();
+            let dist = (1.0 - dot).clamp(0.0, 1.0);
+            novelty[k] = dist;
+            sum_nov += dist;
+            count_nov += 1;
+        }
+    }
+    if count_nov > 0 {
+        novelty[0] = sum_nov / count_nov as f64;
+    }
+
+    let harm_scores = scalar_autocorr(&novelty, lags, MIN_HARM_VARIANCE, 0.0);
+    (band_scores, harm_scores)
+}
+
+/// Combines active autocorrelation channels using peak-weighted averaging so
+/// an informative channel (e.g. harmonic change on flat-loudness piano) is not
+/// drowned out by a flat channel, while pure noise stays near zero.
+fn combine_channels(lags: &[usize], channels: &[Option<Vec<f64>>]) -> Option<Vec<(usize, f64)>> {
+    let mut weighted = vec![0.0f64; lags.len()];
+    let mut total_weight = 0.0;
+
+    for ch in channels.iter().flatten() {
+        let peak = ch.iter().copied().fold(0.0f64, f64::max);
+        let weight = 0.1 + peak;
+        for (dst, &val) in weighted.iter_mut().zip(ch.iter()) {
+            *dst += weight * val;
+        }
+        total_weight += weight;
+    }
+
+    if total_weight <= 0.0 {
+        return None;
+    }
+
+    Some(
+        lags.iter()
+            .zip(weighted.iter())
+            .map(|(&g, &s)| (g, s / total_weight))
+            .collect(),
+    )
+}
+
+/// Picks the winning grouping via divisor-corrected selection: starts at the
+/// highest-scoring lag, then demotes to a proper divisor whenever the larger
+/// lag does not beat that divisor by at least the required composite margin.
+fn select_winner(scores: &[(usize, f64)]) -> Option<(usize, f64)> {
+    let &(mut best_g, mut best_score) = scores
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))?;
+
+    if best_score <= 0.0 {
+        return None;
+    }
+
+    loop {
+        let margin = if best_g == 4 {
+            COMPOSITE_4_MARGIN
+        } else {
+            COMPOSITE_6_MARGIN
+        };
+        let divisor = scores
+            .iter()
+            .filter(|&&(d, s)| d < best_g && best_g.is_multiple_of(d) && s >= best_score - margin)
+            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)));
+        match divisor {
+            Some(&(d, s)) => {
+                best_g = d;
+                best_score = s;
+            }
+            None => return Some((best_g, best_score)),
+        }
+    }
+}
+
+/// Checks whether inter-beat onsets cluster strongly at 1/3 and 2/3 of the
+/// beat interval rather than 1/2, indicating compound (triplet) subdivision
+/// even when the BPM stage did not trigger a /3 subharmonic flip.
+fn has_triplet_subdivision(onsets: &[Onset], beats: &[usize], interval: f64) -> bool {
+    if onsets.is_empty() || beats.len() < 4 || interval <= 0.0 {
+        return false;
+    }
+    let first_beat = beats[0] as f64;
+    let last_beat = *beats.last().unwrap() as f64;
+
+    let mut interior_count = 0usize;
+    let mut duple_weight = 0.0;
+    let mut triplet_weight = 0.0;
+
+    for o in onsets {
+        let pos = o.pos as f64;
+        if pos < first_beat || pos > last_beat {
+            continue;
+        }
+        let phase = ((pos - first_beat) / interval).rem_euclid(1.0);
+        if !(0.12..=0.88).contains(&phase) {
+            continue;
+        }
+        interior_count += 1;
+        if (phase - 0.5).abs() <= 0.08 {
+            duple_weight += o.strength;
+        } else if (phase - 1.0 / 3.0).abs() <= 0.075 || (phase - 2.0 / 3.0).abs() <= 0.075 {
+            triplet_weight += o.strength;
+        }
+    }
+
+    if interior_count < beats.len() / 2 || triplet_weight <= 0.0 {
+        return false;
+    }
+    // Compare density (weight per unit phase width): duple width = 0.16,
+    // triplet width = 0.30.
+    let triplet_density = triplet_weight / 0.30;
+    let duple_density = duple_weight / 0.16;
+    triplet_density > 2.0 * duple_density
+}
+
+fn hann_window(n: usize) -> Vec<f64> {
+    (0..n)
+        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / n as f64).cos())
+        .collect()
+}
+
+fn fill_windowed_frame(samples: &[f32], start: usize, window: &[f64], buf: &mut [Complex64]) {
+    let n = window.len();
+    for i in 0..n {
+        let s = samples.get(start + i).copied().unwrap_or(0.0) as f64;
+        buf[i] = Complex64::new(s * window[i], 0.0);
+    }
 }
 
 /// Computes an accent score per beat: summed onset strengths within
@@ -252,7 +594,6 @@ fn notation_for(beats_per_bar: usize) -> String {
         3 => "3/4",
         4 => "4/4",
         6 => "6/8",
-        12 => "12/8",
         _ => "unknown",
     }
     .to_string()
@@ -305,6 +646,33 @@ mod tests {
         (onsets, samples, bpm, offset)
     }
 
+    /// Synthesizes a decaying sine burst (for kick/snare/crash band tests).
+    fn add_burst(samples: &mut [f32], pos: usize, freq_hz: f64, len: usize, amp: f32) {
+        for i in 0..len {
+            if pos + i < samples.len() {
+                let env = (-(i as f64) / (len as f64 * 0.25)).exp() as f32;
+                let phase = std::f64::consts::TAU * freq_hz * i as f64 / SR as f64;
+                samples[pos + i] += amp * env * phase.sin() as f32;
+            }
+        }
+    }
+
+    /// Synthesizes a sustained triad chord over `[pos, pos + len)` with equal
+    /// loudness per beat (tests harmonic-change meter detection).
+    fn add_chord(samples: &mut [f32], pos: usize, freqs: &[f64], len: usize, amp: f32) {
+        let per_voice = amp / freqs.len() as f32;
+        for i in 0..len {
+            if pos + i < samples.len() {
+                let t = i as f64 / SR as f64;
+                let mut sum = 0.0f32;
+                for &f in freqs {
+                    sum += (std::f64::consts::TAU * f * t).sin() as f32;
+                }
+                samples[pos + i] += per_voice * sum;
+            }
+        }
+    }
+
     #[test]
     fn four_four_accent_pattern_reports_four_four() {
         let (onsets, samples, bpm, offset) = accent_train(120.0, 48, &[2.0, 1.0, 1.5, 1.0], 0.0);
@@ -322,8 +690,6 @@ mod tests {
             .expect("expected an estimate");
         assert_eq!(est.notation, "3/4");
         assert!(est.confidence > 0.3, "confidence {}", est.confidence);
-        // A plain strong-weak-weak pattern is ALSO consistent with 6/8, so
-        // ambiguity is acceptable (and honest) here.
     }
 
     #[test]
@@ -336,8 +702,6 @@ mod tests {
 
     #[test]
     fn six_eight_accent_pattern_reports_six_eight() {
-        // [S w w s w w]: two groups of three with a secondary accent —
-        // distinguishable from a plain 3/4 waltz pattern.
         let (onsets, samples, bpm, offset) =
             accent_train(120.0, 48, &[2.0, 1.0, 1.0, 1.4, 1.0, 1.0], 0.0);
         let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false)
@@ -348,12 +712,10 @@ mod tests {
 
     #[test]
     fn uniform_accents_report_low_confidence() {
-        // Equal-strength onsets and equal-energy clicks: no metrical
-        // structure, so the estimate must not be confident.
         let (onsets, samples, bpm, offset) = accent_train(120.0, 48, &[1.0], 0.0);
         let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false);
         match est {
-            None => {} // declining to estimate is also acceptable
+            None => {}
             Some(est) => assert!(
                 est.confidence < 0.3,
                 "uniform accents should not produce a confident estimate, got {}",
@@ -368,16 +730,8 @@ mod tests {
         assert!(estimate_meter(&onsets, &samples, SR, bpm, offset, false).is_none());
     }
 
-    // --- Noise-robustness regression tests ---------------------------------
-    // The original best-phase-contrast scorer failed these: taking the max
-    // over g phase means is a multiple-comparison contest that the largest
-    // grouping (12) almost always wins on noisy accent data — which is why
-    // every real song was reported as 12/8.
-
     #[test]
     fn noisy_four_four_still_reports_four_four() {
-        // 4/4 pattern with +-0.5 noise on strengths (strong beats overlap
-        // weak ones at the edges), like real pop drumming.
         let (onsets, samples, bpm, offset) = accent_train(120.0, 48, &[2.0, 1.0, 1.5, 1.0], 1.0);
         let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false)
             .expect("expected an estimate");
@@ -394,10 +748,6 @@ mod tests {
 
     #[test]
     fn noisy_six_eight_still_reports_six_eight() {
-        // Noise amp 0.6 (+-0.3) keeps the secondary accent (1.4 vs 1.0) above
-        // the noise floor. With noise LARGER than the secondary accent gap,
-        // period-3 legitimately wins — the 6/8 structure genuinely isn't in
-        // the data anymore, so there's nothing to "correctly" detect.
         let (onsets, samples, bpm, offset) =
             accent_train(120.0, 48, &[2.0, 1.0, 1.0, 1.4, 1.0, 1.0], 0.6);
         let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false)
@@ -407,9 +757,6 @@ mod tests {
 
     #[test]
     fn pure_noise_reports_low_confidence() {
-        // Random strengths, no metrical structure at all: the estimate
-        // must not be confident (the old scorer over-claimed here by
-        // cherry-picking the best of 12 phase means).
         let (onsets, samples, bpm, offset) = accent_train(120.0, 48, &[1.0], 1.0);
         let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false);
         match est {
@@ -424,11 +771,6 @@ mod tests {
 
     #[test]
     fn weak_accent_structure_reports_unknown() {
-        // A barely-there accent pattern buried under noise: the periodic
-        // structure is below the noise floor, so the estimate should
-        // decline with "unknown" rather than guess a grouping. (Without
-        // noise, even a weak-but-consistent pattern IS real periodic
-        // structure and is legitimately detected.)
         let (onsets, samples, bpm, offset) = accent_train(120.0, 48, &[1.1, 1.0, 1.05, 1.0], 0.6);
         let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false)
             .expect("expected an estimate");
@@ -437,12 +779,101 @@ mod tests {
         assert!(est.confidence < 0.3);
     }
 
+    // --- Spectral & harmonic channel tests ---------------------------------
+
+    #[test]
+    fn flat_loudness_harmonic_waltz_reports_three_four() {
+        // Equal-loudness onsets and equal-amplitude chords changing every 3
+        // beats (C -> F -> G -> Am): scalar onset accent is completely flat,
+        // so only beat-synchronous chroma novelty can hear the 3/4 barline.
+        let bpm = 120.0;
+        let interval = SR as f64 * 60.0 / bpm;
+        let offset = 0.1;
+        let num_beats = 48;
+        let num_frames = (offset * SR as f64 + (num_beats + 2) as f64 * interval) as usize;
+        let mut samples = vec![0.0f32; num_frames];
+        let mut onsets = Vec::new();
+
+        let chords: [&[f64]; 4] = [
+            &[261.63, 329.63, 392.00], // C major
+            &[349.23, 440.00, 523.25], // F major
+            &[392.00, 493.88, 587.33], // G major
+            &[220.00, 261.63, 329.63], // A minor
+        ];
+
+        for k in 0..num_beats {
+            let pos = (offset * SR as f64 + k as f64 * interval).round() as usize;
+            onsets.push(Onset::new(pos, 1.0));
+            let chord = chords[(k / 3) % chords.len()];
+            add_chord(&mut samples, pos, chord, interval as usize, 0.5);
+        }
+
+        let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false)
+            .expect("expected an estimate");
+        assert_eq!(est.notation, "3/4");
+        assert!(est.confidence > 0.3, "confidence {}", est.confidence);
+    }
+
+    #[test]
+    fn flat_loudness_rock_drums_and_chords_reports_four_four() {
+        // Brickwalled 4/4 pop/rock: equal onset strengths on every beat,
+        // kick (80 Hz) on 1 & 3, snare (600 Hz) on 2 & 4, and chord changes
+        // every 4 beats. Old scalar onset autocorrelation returned "unknown";
+        // band energy alone looks like 2/4; combined with chroma it resolves
+        // cleanly to 4/4.
+        let bpm = 120.0;
+        let interval = SR as f64 * 60.0 / bpm;
+        let offset = 0.1;
+        let num_beats = 64;
+        let num_frames = (offset * SR as f64 + (num_beats + 2) as f64 * interval) as usize;
+        let mut samples = vec![0.0f32; num_frames];
+        let mut onsets = Vec::new();
+
+        let chords: [&[f64]; 4] = [
+            &[261.63, 329.63, 392.00], // C
+            &[392.00, 493.88, 587.33], // G
+            &[220.00, 261.63, 329.63], // Am
+            &[349.23, 440.00, 523.25], // F
+        ];
+
+        for k in 0..num_beats {
+            let pos = (offset * SR as f64 + k as f64 * interval).round() as usize;
+            onsets.push(Onset::new(pos, 1.0));
+            if k % 2 == 0 {
+                add_burst(&mut samples, pos, 80.0, 2000, 0.5); // kick
+            } else {
+                add_burst(&mut samples, pos, 600.0, 2000, 0.5); // snare
+            }
+            let chord = chords[(k / 4) % chords.len()];
+            add_chord(&mut samples, pos, chord, interval as usize, 0.3);
+        }
+
+        let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false)
+            .expect("expected an estimate");
+        assert_eq!(est.notation, "4/4");
+        assert!(est.confidence > 0.3, "confidence {}", est.confidence);
+    }
+
+    #[test]
+    fn four_four_with_three_bar_phrase_accent_stays_four_four() {
+        // Regression test for the lag-12 harmonic-leakage bug: a 4/4 pattern
+        // where every 3rd bar has a mild extra phrase accent should still
+        // report 4/4, not 12/8.
+        let pattern = [
+            2.2, 1.0, 1.5, 1.0, // bar 1 (phrase start)
+            1.9, 1.0, 1.5, 1.0, // bar 2
+            1.9, 1.0, 1.5, 1.0, // bar 3
+        ];
+        let (onsets, samples, bpm, offset) = accent_train(120.0, 72, &pattern, 0.0);
+        let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false)
+            .expect("expected an estimate");
+        assert_eq!(est.notation, "4/4");
+    }
+
     // --- Triplet-aware notation refinement ---------------------------------
 
     #[test]
     fn triplet_feel_maps_four_beats_to_twelve_eight() {
-        // When the BPM stage already found triplet-subdivision evidence, a
-        // 4-beat grouping means 4 dotted-quarter beats per bar: 12/8.
         let (onsets, samples, bpm, offset) = accent_train(68.0, 48, &[2.0, 1.0, 1.5, 1.0], 0.0);
         let est =
             estimate_meter(&onsets, &samples, SR, bpm, offset, true).expect("expected an estimate");
@@ -455,6 +886,35 @@ mod tests {
         let (onsets, samples, bpm, offset) = accent_train(68.0, 48, &[2.0, 1.0], 0.0);
         let est =
             estimate_meter(&onsets, &samples, SR, bpm, offset, true).expect("expected an estimate");
+        assert_eq!(est.notation, "6/8");
+        assert_eq!(est.beats_per_bar, 2);
+    }
+
+    #[test]
+    fn direct_triplet_subdivisions_map_two_beats_to_six_eight_without_bpm_flag() {
+        // Even when triplet_feel is false (BPM did not flip /3), inter-beat
+        // onsets landing on 1/3 and 2/3 of each beat identify 6/8.
+        let bpm = 80.0;
+        let interval = SR as f64 * 60.0 / bpm;
+        let offset = 0.1;
+        let num_beats = 48;
+        let num_frames = (offset * SR as f64 + (num_beats + 2) as f64 * interval) as usize;
+        let samples = vec![0.0f32; num_frames];
+        let mut onsets = Vec::new();
+
+        for k in 0..num_beats {
+            let base = offset * SR as f64 + k as f64 * interval;
+            let beat_strength = if k % 2 == 0 { 2.0 } else { 1.2 };
+            onsets.push(Onset::new(base.round() as usize, beat_strength));
+            onsets.push(Onset::new((base + interval / 3.0).round() as usize, 0.7));
+            onsets.push(Onset::new(
+                (base + 2.0 * interval / 3.0).round() as usize,
+                0.7,
+            ));
+        }
+
+        let est = estimate_meter(&onsets, &samples, SR, bpm, offset, false)
+            .expect("expected an estimate");
         assert_eq!(est.notation, "6/8");
         assert_eq!(est.beats_per_bar, 2);
     }

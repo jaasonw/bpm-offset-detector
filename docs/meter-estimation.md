@@ -6,8 +6,9 @@ hint, not ground truth — meter estimation from audio is an open research
 problem, and even good systems make mistakes on syncopated or
 weakly-accented music.
 
-Only the beats-per-bar *grouping* is estimated (2, 3, 4, 6, or 12). The
-denominator is notational, not acoustic: 4/4 vs 2/2 and 6/8 vs 3/4
+Only the beats-per-bar *grouping* is estimated (2, 3, 4, or 6, plus
+compound 6/8 and 12/8 labeling when triplet subdivisions are detected).
+The denominator is notational, not acoustic: 4/4 vs 2/2 and 6/8 vs 3/4
 cannot be distinguished from audio alone.
 
 ## Origin
@@ -40,76 +41,65 @@ inputs: the **beat grid** (beat positions implied by the winning BPM +
 offset), the **onsets** (positions + strengths), and a **triplet_feel
 flag** (whether the /3 subharmonic flip fired during BPM detection).
 
-### Step 1 — Turn each beat into an "accent score"
+### Step 1 — Extract three beat-synchronous channels
 
-For every beat position on the grid, sum the strengths of all onsets
-within ±8% of the beat interval around it (`beat_accents`). In most
-music the first beat of a bar is played harder, so the accent sequence
-repeats with period = the meter.
+For every beat on the grid, three complementary signals are computed:
 
-Fallback: if all onset strengths are identical (hand-built data), use
-the waveform's leading-edge energy at each beat instead.
+1. **Onset accent** (`beat_accents`): sum of onset strengths within ±8%
+   of the beat interval (falling back to waveform leading-edge slopes
+   when onset strengths are uniform). Channels with relative spread
+   (`std / |mean|`) below 3% are treated as flat and excluded.
+2. **3-band attack energy**: a beat-centered 2048-sample Hann-windowed
+   FFT split into low (30–160 Hz, kick/bass), mid (160–2000 Hz,
+   snare/body), and high (2000–10000 Hz, hats/crashes), gain-normalized
+   and log-compressed. This separates kick/snare/crash patterns even on
+   brickwalled mixes with flat broadband loudness.
+3. **Harmonic novelty**: a 4096-sample beat-sustain FFT mapped to a
+   12-bin L2-normalized chroma vector, then converted to beat-to-beat
+   cosine distance `1 - dot(chroma[k], chroma[k-1])`. Chord changes
+   spike at bar boundaries regardless of whether the same chord repeats
+   every bar.
 
-Example for a 4/4 rock beat (kick hit harder on beat 1):
+### Step 2 — Pearson autocorrelation at four candidate lags
 
-```
-beat:     1    2    3    4    1    2    3    4   ...
-accents: [3.0, 2.0, 2.5, 2.0, 3.0, 2.0, 2.5, 2.0, ...]
-```
+For each active channel and candidate grouping `g ∈ {2, 3, 4, 6}`,
+compute the mean-centered Pearson autocorrelation at lag `g` (normalized
+by overlapping window energies so all lags stay on equal footing
+regardless of clip length). Raw lag-12 is excluded because 4-bar chord
+progressions in 3/4 and 3-bar phrases in 4/4 otherwise false-trigger it;
+12/8 is instead produced from `g=4` with triplet subdivisions.
 
-### Step 2 — Mean-center and measure total energy
+### Step 3 — Peak-weighted channel combination
 
-Subtract the mean from the sequence, then compute the sum of squares
-(the zero-lag energy). Pure noise scores ~0 at every lag in the next
-step, so no grouping can win by luck. If the energy is ~0 (completely
-uniform accents), there is no structure to find and the stage returns
-"no estimate".
+Active channels are averaged with weights `0.1 + max_g R_c(g)` so an
+informative channel (such as chroma on flat-loudness piano) is not
+drowned out by a flat channel, while pure noise stays near zero.
 
-### Step 3 — Autocorrelation at five candidate lags
+### Step 4 — Divisor-corrected winner selection
 
-For each candidate grouping g ∈ {2, 3, 4, 6, 12}, compute the
-mean-centered autocorrelation at lag g, normalized by the zero-lag
-energy (score in [−1, 1]).
-
-A period-g pattern correlates strongly at lag g — but also at multiples
-of g. This "harmonic leakage" matters in step 4. Noise scores ~0
-everywhere. This replaced the original best-phase-contrast scorer, which
-took the max over g phase means — a multiple-comparison contest the
-largest grouping (12) almost always won on real (noisy) accent data,
-reporting 12/8 for every song regardless of true meter.
-
-### Step 4 — Pick the winner: smallest lag near the max
-
-The winner is the **smallest lag whose score is within 0.05 of the best
-score** (`TIE_MARGIN`). Because of harmonic leakage, lag-12 often *ties*
-lag-4 on a true 4/4 song; the fundamental (4) is musically meaningful,
-the multiple (12) is not, so ties break small.
-
-**This is where the main remaining bug lives.** If a song has
-phrase-level structure (every 3rd bar accented harder), lag-12 doesn't
-just tie lag-4 — it *beats* it by more than 0.05, and the tie-break
-can't save the 4/4 reading.
+Start from the highest-scoring lag. If a proper divisor (`d < g` and
+`g % d == 0`) scores within the composite margin (`0.01` for lag-4 over
+lag-2; `0.12` for lag-6 over lag-2/3) of the winner, demote to the
+highest-scoring such divisor. Composite groupings (4 and 6) must add
+real structure beyond their divisors to win.
 
 ### Step 5 — Abstain if the winner is weak
 
 If the winning score is below **0.3** (`CONFIDENCE_FLOOR`), report
-`"unknown"` (`beats_per_bar: 0`) instead of guessing. In much of pop,
-drums hit every beat with near-equal strength and bar accents live in
-the bass/harmony/vocals, which this feature cannot hear. Abstention is
-honest behavior, not a bug.
+`"unknown"` (`beats_per_bar: 0`) instead of guessing.
 
 ### Step 6 — Ambiguity flag
 
 If a *different* grouping family (not a multiple of the winner) scored
-≥ 80% as well (`AMBIGUITY_RATIO`) — the classic case is 6/8 vs 3/4 —
-the estimate is marked `ambiguous`.
+≥ 80% as well (`AMBIGUITY_RATIO`), the estimate is marked `ambiguous`.
 
-### Step 7 — Map to notation
+### Step 7 — Map to notation (with direct triplet check)
 
-- g=2 → "2/4", g=3 → "3/4", g=4 → "4/4", g=6 → "6/8", g=12 → "12/8"
-- **Triplet refinement**: when the BPM stage's /3 flip fired
-  (triplet_feel), the beat unit is compound, so g=2 prints as "6/8" and
-  g=4 as "12/8".
+- `g=2 → "2/4"`, `g=3 → "3/4"`, `g=4 → "4/4"`, `g=6 → "6/8"`
+- **Compound refinement**: when either the BPM stage's `/3` flip fired
+  (`triplet_feel`) or inter-beat onsets cluster at 1/3 and 2/3 of the
+  beat at >2× the density of 1/2 (`has_triplet_subdivision`), `g=2`
+  reports `"6/8"` and `g=4` reports `"12/8"`.
 
 ## Failure modes (observed on real maps)
 

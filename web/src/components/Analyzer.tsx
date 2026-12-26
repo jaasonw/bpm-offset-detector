@@ -19,6 +19,11 @@ const FITNESS_HELP =
   "The scale is arbitrary, so only compare rows within one song, not between songs. " +
   "The top candidate can show a lower fitness when a correction pass overrode the raw score.";
 
+const METER_HELP =
+  "Experimental beats-per-bar estimate from onset accents, 3-band attack energy, " +
+  "and beat-to-beat chord changes over the top BPM candidate. " +
+  "Reports unknown when periodic bar structure is too weak.";
+
 function formatOffset(seconds: number): string {
   return `${Math.round(seconds * 1000)}ms`;
 }
@@ -365,6 +370,29 @@ export default function Analyzer() {
               ))}
             </tbody>
           </table>
+
+          {result.meterEstimate && (
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs">
+              <span className="text-muted-foreground">
+                Time signature
+                <span
+                  tabIndex={0}
+                  title={METER_HELP}
+                  aria-label={METER_HELP}
+                  className="ml-1 cursor-help rounded-full border border-border px-1 text-[10px] font-normal text-muted-foreground"
+                >
+                  ?
+                </span>
+              </span>
+              <span className="font-medium text-foreground">
+                {result.meterEstimate.timeSignature}
+                <span className="ml-1.5 font-normal text-muted-foreground">
+                  (experimental, confidence {result.meterEstimate.confidence.toFixed(2)}
+                  {result.meterEstimate.ambiguous ? ", ambiguous" : ""})
+                </span>
+              </span>
+            </div>
+          )}
 
           {decoded && result.results[selectedIndex] && (
             <WaveformView

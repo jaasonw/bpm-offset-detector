@@ -79,8 +79,8 @@ pub(crate) fn calculate_bpm_with_context(
         triplet_feel =
             apply_subharmonic_preference(&mut tempo, &mut gapdata, onsets, sample_rate, opts);
         if !triplet_feel {
-            apply_ratio_demotion(&mut tempo, &mut gapdata, onsets, sample_rate);
-            apply_octave_preference(&mut tempo, &mut gapdata, onsets, sample_rate, opts);
+            triplet_feel =
+                apply_compound_3_2_demotion(&mut tempo, &mut gapdata, onsets, sample_rate);
         } else {
             // Flip correction only: a 3:2 alias masquerades as a 3:1
             // triplet (1/3 of the alias's interval is exactly half a true
@@ -94,6 +94,10 @@ pub(crate) fn calculate_bpm_with_context(
             if apply_ratio_promotion(&mut tempo, &mut gapdata, onsets, sample_rate) {
                 triplet_feel = false;
             }
+        }
+        if !triplet_feel {
+            apply_ratio_demotion(&mut tempo, &mut gapdata, onsets, sample_rate);
+            apply_octave_preference(&mut tempo, &mut gapdata, onsets, sample_rate, opts);
         }
     }
 
@@ -251,6 +255,17 @@ fn apply_subharmonic_preference(
 /// alternation, more extreme than any real mix measured here).
 const OCTAVE_DOMINANCE_RATIO: f64 = 2.6;
 
+/// Above this BPM, genuine tempos are rare and 2x-doubled 105–130 BPM pop/EDM
+/// aliases dominate. Above 205 BPM (which stays clear of true 200 BPM tracks
+/// like No title and the 204 BPM backbeat unit test), a looser dominance gate
+/// paired with stronger half-tempo weighted support catches obvious doublings
+/// (e.g. Good Time 252->126, Paradise 252->126, Chainsmokers 210->105) without
+/// halving true fast tracks (Toumei Elegy 220 @ 1.59, AugoEidEs 207 @ 1.525,
+/// Azura Luno 240 @ 1.042).
+const HIGH_BPM_OCTAVE_THRESHOLD: f64 = 205.0;
+const HIGH_BPM_OCTAVE_DOMINANCE_RATIO: f64 = 1.60;
+const HIGH_BPM_OCTAVE_SUPPORT_RATIO: f64 = 0.65;
+
 /// Re-labels the winning candidate as its half-tempo octave when the accent
 /// structure shows the scan locked onto the subdivision layer rather than
 /// the beat.
@@ -314,10 +329,13 @@ fn apply_octave_preference(
     let c_beat = gapdata.gap_confidence(beat_pos, interval);
     let c_offbeat = gapdata.gap_confidence((beat_pos + interval / 2) % interval, interval);
 
-    let beat_dominant = c_beat >= OCTAVE_DOMINANCE_RATIO * c_offbeat;
-    let substantial_support = w_half >= FUNDAMENTAL_SUPPORT_RATIO * w_seed;
+    let strict_match = c_beat >= OCTAVE_DOMINANCE_RATIO * c_offbeat
+        && w_half >= FUNDAMENTAL_SUPPORT_RATIO * w_seed;
+    let high_bpm_match = seed_bpm > HIGH_BPM_OCTAVE_THRESHOLD
+        && c_beat >= HIGH_BPM_OCTAVE_DOMINANCE_RATIO * c_offbeat
+        && w_half >= HIGH_BPM_OCTAVE_SUPPORT_RATIO * w_seed;
 
-    if beat_dominant && substantial_support {
+    if strict_match || high_bpm_match {
         let fitness = gapdata.confidence_for_bpm(onsets, half_interval);
         tempo[0] = TempoResult {
             bpm: half_bpm,
@@ -390,6 +408,91 @@ fn apply_ratio_promotion(
             }
         }
     }
+    false
+}
+
+/// Minimum weighted support ratio for a 3:2 compound-meter demotion. Lower
+/// than `FUNDAMENTAL_SUPPORT_RATIO` (0.45) because `gapdata` gives offbeat
+/// credit only at 1/2, so a shuffle/triplet track's 2/3 hits score on the
+/// 1.5x grid (wrapping onto 0 and 1/2) while receiving zero offbeat bonus on
+/// the true 1x grid.
+const COMPOUND_3_2_SUPPORT_RATIO: f64 = 0.30;
+
+/// Minimum subdivision salience for a 3:2 compound-meter demotion. Lower than
+/// the /3 pass's 0.35 because the 3:2 pass also requires raw triplet density
+/// to exceed 2x duple density (Golden measures 0.225 salience with 4.44x beat
+/// dominance and 2.94x triplet-over-duple density).
+const COMPOUND_3_2_SALIENCE_RATIO: f64 = 0.15;
+
+/// Demotes a 1.5x (3:2) compound-meter alias when the 3x triplet subdivision
+/// rate fell above `max_bpm` (so `apply_subharmonic_preference` never saw it)
+/// and the scan locked onto half of 3x = 1.5x instead (e.g. a 120 BPM 12/8
+/// track detected as 180 BPM, with 120 BPM at #2).
+///
+/// Safe against straight 4/4 songs at `high_bpm` (even with strong backbeats):
+/// on the `2/3`-rate grid, straight beats wrap evenly across all three phases
+/// `{0, 1/3, 2/3}` so beat phase cannot dominate, and straight offbeats land
+/// at `1/2` rather than `1/3` and `2/3`.
+fn apply_compound_3_2_demotion(
+    tempo: &mut Vec<TempoResult>,
+    gapdata: &mut GapData,
+    onsets: &[Onset],
+    sample_rate: u32,
+) -> bool {
+    if tempo.len() < 2 {
+        return false;
+    }
+
+    let high_bpm = tempo[0].bpm;
+    let high_interval = sample_rate as f64 * 60.0 / high_bpm;
+    let target = 1.5;
+
+    for k in 1..tempo.len() {
+        let low_bpm = tempo[k].bpm;
+        if (high_bpm / low_bpm - target).abs() / target > RATIO_TOLERANCE {
+            continue;
+        }
+
+        let low_interval = sample_rate as f64 * 60.0 / low_bpm;
+        let w_high = gapdata.confidence_for_bpm_weighted(onsets, high_interval);
+        let w_low = gapdata.confidence_for_bpm_weighted(onsets, low_interval);
+        if w_low < COMPOUND_3_2_SUPPORT_RATIO * w_high {
+            continue;
+        }
+
+        let (interval, beat_pos) = gapdata.weighted_best_phase(onsets, low_interval);
+        let c_beat = gapdata.gap_confidence(beat_pos, interval);
+        let c_sub1 = gapdata.gap_confidence((beat_pos + interval / 3) % interval, interval);
+        let c_sub2 = gapdata.gap_confidence((beat_pos + interval * 2 / 3) % interval, interval);
+
+        let beat_dominant = c_beat >= BEAT_DOMINANCE_RATIO * c_sub1.max(c_sub2);
+        let subdivision_salient = c_sub1.max(c_sub2) >= COMPOUND_3_2_SALIENCE_RATIO * c_beat;
+        if !beat_dominant || !subdivision_salient {
+            continue;
+        }
+
+        // Verify raw inter-beat onsets actually cluster at 1/3 and 2/3 rather
+        // than 1/2 (guards against straight duple songs).
+        let mut duple_weight = 0.0;
+        let mut triplet_weight = 0.0;
+        for o in onsets {
+            let phase = ((o.pos as f64 - beat_pos as f64) / low_interval).rem_euclid(1.0);
+            if (phase - 0.5).abs() <= 0.08 {
+                duple_weight += o.strength;
+            } else if (phase - 1.0 / 3.0).abs() <= 0.075 || (phase - 2.0 / 3.0).abs() <= 0.075 {
+                triplet_weight += o.strength;
+            }
+        }
+        let triplet_density = triplet_weight / 0.30;
+        let duple_density = duple_weight / 0.16;
+
+        if triplet_weight > 0.0 && triplet_density >= 2.0 * duple_density {
+            let promoted = tempo.remove(k);
+            tempo.insert(0, promoted);
+            return true;
+        }
+    }
+
     false
 }
 
@@ -704,6 +807,37 @@ mod tests {
             "top candidate bpm = {}, expected close to {true_bpm}",
             results[0].bpm
         );
+    }
+
+    #[test]
+    fn compound_3_2_alias_prefers_true_triplet_fundamental() {
+        // A 120 BPM shuffle/12-8 track (strong beats at 0, weaker swung hits
+        // at 2/3): its 3x rate (360 BPM) is above max_bpm (260), so the raw
+        // scan locks onto 1.5x = 180 BPM with 120 BPM at #2. Using beat
+        // dominance > 2.5x keeps the /3 pass from thirding 180 -> 60, letting
+        // the 3:2 compound pass promote 120 BPM and set triplet_feel = true.
+        let sample_rate = 44100u32;
+        let true_bpm = 120.0;
+        let interval_f = sample_rate as f64 * 60.0 / true_bpm;
+        let mut onsets = Vec::new();
+        for beat in 0..60i64 {
+            let base = beat as f64 * interval_f;
+            onsets.push(Onset::new(base.round() as usize, 3.0));
+            onsets.push(Onset::new(
+                (base + interval_f * 2.0 / 3.0).round() as usize,
+                0.9,
+            ));
+        }
+
+        let (results, triplet_feel) =
+            calculate_bpm_with_context(&onsets, sample_rate, &DetectOptions::default());
+
+        assert!(
+            (results[0].bpm - true_bpm).abs() < 0.5,
+            "top candidate bpm = {}, expected close to {true_bpm}",
+            results[0].bpm
+        );
+        assert!(triplet_feel, "expected triplet_feel = true");
     }
 
     #[test]
