@@ -459,7 +459,7 @@ export default function WaveformView({
           </div>
           {(customBpm !== bpm || customOffset !== offset) && (
             <Button type="button" variant="outline" size="xs" onClick={resetToDetected}>
-              Reset to detected
+              Reset
             </Button>
           )}
         </div>

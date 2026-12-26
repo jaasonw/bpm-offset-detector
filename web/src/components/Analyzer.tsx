@@ -6,23 +6,8 @@ import { analyzeAudio, type AnalyzeResult } from "@/lib/tempo-wasm";
 import WaveformView from "@/components/WaveformView";
 import { loadSavedOptions, persistOption } from "@/lib/options-storage";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-
-// Note the last sentence: the correction passes in bpm.rs promote a candidate
-// by position without rewriting its fitness, so the top row legitimately shows
-// a lower number than the row beneath it. Without saying so, the table reads
-// like a sorting bug.
-const FITNESS_HELP =
-  "How sharply onsets line up on this tempo's grid — higher is a cleaner fit. " +
-  "The scale is arbitrary, so only compare rows within one song, not between songs. " +
-  "The top candidate can show a lower fitness when a correction pass overrode the raw score.";
-
-const METER_HELP =
-  "Experimental beats-per-bar estimate from onset accents, 3-band attack energy, " +
-  "and beat-to-beat chord changes over the top BPM candidate. " +
-  "Reports unknown when periodic bar structure is too weak.";
 
 function formatOffset(seconds: number): string {
   return `${Math.round(seconds * 1000)}ms`;
@@ -31,7 +16,6 @@ function formatOffset(seconds: number): string {
 export default function Analyzer() {
   const [minBpm, setMinBpm] = useState(40);
   const [maxBpm, setMaxBpm] = useState(260);
-  const [subharmonicPreference, setSubharmonicPreference] = useState(true);
   const [start, setStart] = useState(0);
   const [duration, setDuration] = useState(60);
   // Mirrors the committed numbers above as free-typed text: a controlled
@@ -72,8 +56,6 @@ export default function Analyzer() {
       setMaxBpm(saved.maxBpm);
       setMaxBpmInput(String(saved.maxBpm));
     }
-    if (typeof saved.subharmonicPreference === "boolean")
-      setSubharmonicPreference(saved.subharmonicPreference);
     if (typeof saved.start === "number") {
       setStart(saved.start);
       setStartInput(String(saved.start));
@@ -137,7 +119,6 @@ export default function Analyzer() {
         const out = await analyzeAudio(samples, sampleRate, {
           minBpm: mn,
           maxBpm: mx,
-          subharmonicPreference,
         });
         setResult(out);
         setDecoded(decodedAudio);
@@ -148,7 +129,7 @@ export default function Analyzer() {
         setStatus("error");
       }
     },
-    [start, duration, minBpm, maxBpm, subharmonicPreference],
+    [start, duration, minBpm, maxBpm],
   );
 
   const busy = status === "decoding" || status === "analyzing";
@@ -287,23 +268,6 @@ export default function Analyzer() {
               onBlur={commitOptions}
             />
           </div>
-          <div className="col-span-2 flex items-center gap-2">
-            <Checkbox
-              id={`${fieldId}-subharmonic`}
-              checked={subharmonicPreference}
-              onCheckedChange={(checked) => {
-                const v = checked === true;
-                setSubharmonicPreference(v);
-                persistOption("subharmonicPreference", v);
-              }}
-            />
-            <Label
-              htmlFor={`${fieldId}-subharmonic`}
-              className="text-xs font-normal text-muted-foreground"
-            >
-              Subharmonic preference (fixes triplet-feel songs reported at 3x tempo)
-            </Label>
-          </div>
           {/* Invisible submit target: without a submit control, Enter in a
               multi-field form doesn't reliably fire onSubmit in every browser. */}
           <button type="submit" className="hidden" aria-hidden="true" tabIndex={-1} />
@@ -323,20 +287,7 @@ export default function Analyzer() {
               <tr className="border-b border-border text-left">
                 <th className="py-1 pr-4 font-medium">BPM</th>
                 <th className="py-1 pr-4 font-medium">Offset</th>
-                <th className="py-1 font-medium">
-                  Fitness
-                  <span
-                    // Native title rather than a tooltip component: this is the
-                    // only tooltip in the app, and it works on touch-and-hold
-                    // and with a screen reader without pulling in a primitive.
-                    tabIndex={0}
-                    title={FITNESS_HELP}
-                    aria-label={FITNESS_HELP}
-                    className="ml-1 cursor-help rounded-full border border-border px-1 text-[10px] font-normal text-muted-foreground"
-                  >
-                    ?
-                  </span>
-                </th>
+                <th className="py-1 font-medium">Fitness</th>
               </tr>
             </thead>
             <tbody>
@@ -373,22 +324,11 @@ export default function Analyzer() {
 
           {result.meterEstimate && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs">
-              <span className="text-muted-foreground">
-                Time signature
-                <span
-                  tabIndex={0}
-                  title={METER_HELP}
-                  aria-label={METER_HELP}
-                  className="ml-1 cursor-help rounded-full border border-border px-1 text-[10px] font-normal text-muted-foreground"
-                >
-                  ?
-                </span>
-              </span>
+              <span className="text-muted-foreground">Time signature</span>
               <span className="font-medium text-foreground">
                 {result.meterEstimate.timeSignature}
                 <span className="ml-1.5 font-normal text-muted-foreground">
-                  (experimental, confidence {result.meterEstimate.confidence.toFixed(2)}
-                  {result.meterEstimate.ambiguous ? ", ambiguous" : ""})
+                  ({Math.round(result.meterEstimate.confidence * 100)}%)
                 </span>
               </span>
             </div>
@@ -404,24 +344,6 @@ export default function Analyzer() {
               offset={result.results[selectedIndex].offset}
             />
           )}
-
-          <details className="text-xs text-muted-foreground">
-            <summary className="cursor-pointer">Known limitations</summary>
-            <ul className="mt-2 list-disc pl-4">
-              <li>
-                Offset tends to run late vs. human-marked beats — roughly +2ms on sharp
-                transients up to +27ms on soft ones.
-              </li>
-              <li>
-                When the strongest transient layer sits on the offbeat, the estimator can lock
-                onto the offbeat grid instead (half a beat off).
-              </li>
-              <li>
-                Browser decoding doesn&apos;t trim MP3 encoder-delay padding the way the CLI
-                does, so offsets on some MP3s may run a few tens of ms later than the CLI&apos;s.
-              </li>
-            </ul>
-          </details>
         </div>
       )}
     </div>

@@ -5,15 +5,9 @@ export default function Home() {
   return (
     <div className="flex flex-1 flex-col items-center justify-center bg-background px-6 py-6 font-sans">
       <main className="flex w-full max-w-2xl flex-col items-center gap-3">
-        <div className="flex flex-col items-center gap-1 text-center">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-            BPM &amp; Offset Analyzer
-          </h1>
-          <p className="max-w-none text-sm text-muted-foreground sm:whitespace-nowrap">
-            Upload an audio file to detect bpm and offset. Analysis runs entirely in your
-            browser.
-          </p>
-        </div>
+        <h1 className="text-center text-2xl font-semibold tracking-tight text-foreground">
+          BPM &amp; Offset Analyzer
+        </h1>
         <Analyzer />
       </main>
       <footer className="mt-6 flex flex-col items-center gap-1 text-xs text-muted-foreground">
