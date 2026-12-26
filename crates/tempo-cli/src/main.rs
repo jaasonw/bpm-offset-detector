@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use tempo_core::{
-    detect_sections, detect_with_onsets, estimate_meter, DetectOptions, MeterEstimate, TempoResult,
+    detect_sections, detect_with_onsets, estimate_meter, extract_meter_features, DetectOptions,
+    MeterEstimate, TempoResult,
 };
 
 use tempo_cli::decode::decode_audio_file;
@@ -54,6 +55,9 @@ struct SharedOptions {
     /// Auto-detect tempo sections across the full audio slice (variable BPM).
     #[arg(long)]
     sections: bool,
+    /// Print the 84-dim beat-synchronous meter feature vector as compact JSON.
+    #[arg(long, hide = true)]
+    meter_features: bool,
 }
 
 #[derive(Subcommand)]
@@ -184,6 +188,33 @@ fn run_single(
     }
     let (onsets, results, context) =
         detect_with_onsets(slice, sample_rate, &detect_options_from(options));
+
+    if options.meter_features {
+        if let Some(top) = results.first() {
+            if let Some(feats) = extract_meter_features(
+                &onsets,
+                slice,
+                sample_rate,
+                top.bpm,
+                top.offset,
+                context.triplet_feel,
+            ) {
+                #[derive(Serialize)]
+                struct FeatOut {
+                    bpm: f64,
+                    offset: f64,
+                    features: Vec<f32>,
+                }
+                let out = FeatOut {
+                    bpm: top.bpm,
+                    offset: top.offset,
+                    features: feats.to_vec(),
+                };
+                println!("{}", serde_json::to_string(&out)?);
+            }
+        }
+        return Ok(());
+    }
 
     let meter = results
         .first()

@@ -13,13 +13,14 @@ mod bpm;
 mod gapdata;
 mod interval;
 mod meter;
+mod meter_model;
 mod offset;
 mod onset;
 mod polyfit;
 mod sections;
 mod window;
 
-pub use meter::MeterEstimate;
+pub use meter::{extract_meter_features, MeterEstimate, METER_FEATURE_DIM};
 pub use polyfit::{polyfit_cubic, polyval};
 pub use sections::TempoSection;
 
