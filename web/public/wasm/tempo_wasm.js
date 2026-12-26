@@ -20,6 +20,24 @@ export function analyze(samples, sample_rate, opts) {
     return takeFromExternrefTable0(ret[0]);
 }
 
+/**
+ * Auto-detects tempo sections across the full mono `f32` PCM buffer, returning
+ * an array of `{ start, end, steady, results, meterEstimate }`.
+ * @param {Float32Array} samples
+ * @param {number} sample_rate
+ * @param {any} opts
+ * @returns {any}
+ */
+export function analyze_sections(samples, sample_rate, opts) {
+    const ptr0 = passArrayF32ToWasm0(samples, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.analyze_sections(ptr0, len0, sample_rate, opts);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
 export function init_panic_hook() {
     wasm.init_panic_hook();
 }

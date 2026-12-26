@@ -9,33 +9,39 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
-// The overview is for navigation only, so it stays thin; the detail pane is
-// where alignment is actually judged and gets the vertical room.
-const OVERVIEW_HEIGHT = 56;
+const OVERVIEW_HEIGHT = 60;
 const DETAIL_HEIGHT = 184;
-/** Detail window span. 2s across ~700px is ~3ms/px — fine enough to see the
- *  documented offset bias (+2ms..+27ms) as an actual gap. */
-const DETAIL_SPAN_S = 2;
-/** Below this spacing the overview grid is a solid wall of ink, not a grid. */
+const DEFAULT_DETAIL_SPAN_S = 2;
+const MIN_DETAIL_SPAN_S = 0.5;
+const MAX_DETAIL_SPAN_S = 30;
 const MIN_GRID_SPACING_PX = 3;
+const MIN_ANALYSIS_SPAN_S = 5;
+const HANDLE_HIT_PX = 9;
+const MOVE_BAR_HEIGHT_PX = 14;
 
-// The app palette is fully achromatic, so the beat grid gets the one chromatic
-// accent — it has to read as "not part of the waveform" at a glance.
 const GRID_COLOR = "#f59e0b";
 const PLAYHEAD_COLOR = "#ef4444";
+
+export interface AnalysisRange {
+  start: number;
+  end: number;
+}
 
 interface Props {
   samples: Float32Array;
   sampleRate: number;
-  /** Offset of the analyzed slice within the source file, for display only. */
-  startSeconds: number;
   bpm: number;
-  /** Seconds from the start of the analyzed slice. */
   offset: number;
+  analysisRange: AnalysisRange;
+  onAnalysisRangeCommit: (range: AnalysisRange) => void;
 }
 
-/** Keeps custom BPM/offset editable while never letting them go non-finite or
- *  negative BPM, which would divide-by-zero or invert the click scheduler. */
+type DragMode =
+  | { kind: "seek" }
+  | { kind: "left" }
+  | { kind: "right" }
+  | { kind: "move"; anchorTime: number; origStart: number; origEnd: number };
+
 function clampBpm(bpm: number): number {
   if (!Number.isFinite(bpm) || bpm <= 0) return 1;
   return bpm;
@@ -43,7 +49,8 @@ function clampBpm(bpm: number): number {
 
 interface Palette {
   wave: string;
-  axis: string;
+  fg: string;
+  bg: string;
   window: string;
 }
 
@@ -52,7 +59,8 @@ function readPalette(el: HTMLElement): Palette {
   const v = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
   return {
     wave: v("--muted-foreground", "#888"),
-    axis: v("--border", "#ccc"),
+    fg: v("--foreground", "#fff"),
+    bg: v("--background", "#000"),
     window: v("--accent", "#eee"),
   };
 }
@@ -64,8 +72,13 @@ function formatTime(seconds: number): string {
   return `${mins}:${secs.toFixed(2).padStart(5, "0")}`;
 }
 
-/** Sizes the backing store to the device pixel ratio and returns the CSS-pixel
- *  box. 1px beat lines blur into 2px mush on HiDPI without this. */
+function formatShortTime(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
 function prepareCanvas(
   canvas: HTMLCanvasElement,
   cssHeight: number,
@@ -126,7 +139,6 @@ function drawGrid(
   for (let n = first; ; n++) {
     const t = offset + n * interval;
     if (t > toTime) break;
-    // +0.5 puts the stroke on a pixel center so a 1px line stays 1px.
     const x = Math.round(((t - fromTime) / span) * width) + 0.5;
     ctx.moveTo(x, 0);
     ctx.lineTo(x, height);
@@ -137,35 +149,38 @@ function drawGrid(
 export default function WaveformView({
   samples,
   sampleRate,
-  startSeconds,
   bpm,
   offset,
+  analysisRange,
+  onAnalysisRangeCommit,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const overviewRef = useRef<HTMLCanvasElement>(null);
   const detailRef = useRef<HTMLCanvasElement>(null);
   const frameRef = useRef<number | null>(null);
+  const dragRef = useRef<DragMode | null>(null);
+
+  const duration = samples.length / sampleRate;
+  const maxSpan = Math.min(MAX_DETAIL_SPAN_S, Math.max(MIN_DETAIL_SPAN_S, duration));
 
   const [width, setWidth] = useState(0);
   const [playhead, setPlayhead] = useState(0);
   const [playing, setPlaying] = useState(false);
-  // Lazy initializer rather than a restore-on-mount effect: this component only
-  // ever mounts after an analysis completes, well past hydration, so reading
-  // localStorage during its first render can't cause a server/client mismatch.
   const [volume, setVolume] = useState(() => savedOr("volume", 1));
+  const [detailSpan, setDetailSpan] = useState(() =>
+    Math.min(DEFAULT_DETAIL_SPAN_S, maxSpan),
+  );
+  const [draftRange, setDraftRange] = useState<AnalysisRange>(analysisRange);
+  const [hoverCursor, setHoverCursor] = useState<string>("cursor-pointer");
   const { resolvedTheme } = useTheme();
 
-  // Editable overrides, seeded from the selected candidate. Kept separate from
-  // the `bpm`/`offset` props so switching candidates resets them, but typing
-  // in the boxes (or hitting 2x/0.5x) doesn't fight the prop on every render.
   const [customBpm, setCustomBpm] = useState(bpm);
   const [customOffset, setCustomOffset] = useState(offset);
   const [bpmInput, setBpmInput] = useState(() => bpm.toFixed(2));
   const [offsetInput, setOffsetInput] = useState(() => (offset * 1000).toFixed(1));
 
   useEffect(() => {
-    /* eslint-disable react-hooks/set-state-in-effect -- resetting the
-       override on a genuine candidate switch, not syncing derived state */
+    /* eslint-disable react-hooks/set-state-in-effect -- syncing on candidate/re-analysis change */
     setCustomBpm(bpm);
     setCustomOffset(offset);
     setBpmInput(bpm.toFixed(2));
@@ -173,12 +188,16 @@ export default function WaveformView({
     /* eslint-enable react-hooks/set-state-in-effect */
   }, [bpm, offset]);
 
-  const duration = samples.length / sampleRate;
-
-  // One player per mounted view. The caller remounts this component (via
-  // `key`) for each new analysis, so there is no in-place reload to handle —
-  // which keeps transport state out of effect-driven resets.
   const [player] = useState(() => new BeatPlayer());
+
+  useEffect(() => {
+    /* eslint-disable-next-line react-hooks/set-state-in-effect */
+    setDraftRange(analysisRange);
+    if (player.currentTime < analysisRange.start || player.currentTime >= analysisRange.end) {
+      player.seek(analysisRange.start);
+      setPlayhead(player.currentTime);
+    }
+  }, [analysisRange, player]);
 
   useEffect(() => {
     player.load(samples, sampleRate);
@@ -201,10 +220,6 @@ export default function WaveformView({
     setOffsetInput(safeMs.toFixed(1));
   }, []);
 
-  /** Applies whatever the field currently parses to, without touching the
-   *  field's text — reformatting mid-keystroke (e.g. "120." -> "120") would
-   *  fight the user's cursor. Silently no-ops on an unparseable/incomplete
-   *  value (empty, "-", "1.") until it becomes valid. */
   const handleBpmInput = useCallback((raw: string) => {
     setBpmInput(raw);
     const parsed = parseFloat(raw);
@@ -224,8 +239,28 @@ export default function WaveformView({
     setOffsetInput((offset * 1000).toFixed(1));
   }, [bpm, offset]);
 
-  // The click is the whole point of playback here, so it's always on; use the
-  // volume slider to pull the pair down.
+  const zoomBy = useCallback(
+    (factor: number) => {
+      setDetailSpan((prev) =>
+        Math.max(MIN_DETAIL_SPAN_S, Math.min(maxSpan, prev * factor)),
+      );
+    },
+    [maxSpan],
+  );
+
+  // Non-passive wheel listener on the detail canvas so scrolling zooms without
+  // scrolling the page.
+  useEffect(() => {
+    const canvas = detailRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      zoomBy(e.deltaY > 0 ? 1.25 : 0.8);
+    };
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [zoomBy]);
+
   useEffect(() => {
     player.setClickEnabled(true);
   }, [player]);
@@ -234,24 +269,23 @@ export default function WaveformView({
     player.setVolume(volume);
   }, [player, volume]);
 
-  // Track the canvas width so peaks are recomputed on resize, not stretched.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    // ResizeObserver fires once on observe(), which covers the initial width —
-    // no synchronous setState needed here.
     const observer = new ResizeObserver(() => setWidth(el.clientWidth));
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
-  // The expensive reduction: whole-track min/max, once per (file, width).
   const overviewPeaks = useMemo(
     () => (width > 0 ? computePeaks(samples, width) : null),
     [samples, width],
   );
 
-  const detailFrom = Math.max(0, Math.min(playhead - DETAIL_SPAN_S / 2, duration - DETAIL_SPAN_S));
+  const detailFrom = Math.max(
+    0,
+    Math.min(playhead - detailSpan / 2, Math.max(0, duration - detailSpan)),
+  );
 
   const draw = useCallback(() => {
     const container = containerRef.current;
@@ -260,23 +294,56 @@ export default function WaveformView({
     if (!container || !overview || !detail || !overviewPeaks) return;
     const palette = readPalette(container);
     const head = player.currentTime;
-    const from = Math.max(0, Math.min(head - DETAIL_SPAN_S / 2, duration - DETAIL_SPAN_S));
-    const to = from + DETAIL_SPAN_S;
+    const span = Math.min(detailSpan, Math.max(MIN_DETAIL_SPAN_S, duration));
+    const from = Math.max(0, Math.min(head - span / 2, Math.max(0, duration - span)));
+    const to = from + span;
 
     const ov = prepareCanvas(overview, OVERVIEW_HEIGHT);
     if (ov) {
-      // Detail window indicator, drawn under the waveform.
-      if (duration > 0) {
-        ov.ctx.fillStyle = palette.window;
-        const wx = (from / duration) * ov.width;
-        const ww = Math.max(2, (DETAIL_SPAN_S / duration) * ov.width);
-        ov.ctx.fillRect(wx, 0, ww, ov.height);
-      }
+      // 1. Waveform + beat grid first.
       drawPeaks(ov.ctx, overviewPeaks, ov.width, ov.height, palette.wave);
       drawGrid(ov.ctx, ov.width, ov.height, customBpm, customOffset, 0, duration);
+
       if (duration > 0) {
+        const rx1 = Math.round((draftRange.start / duration) * ov.width);
+        const rx2 = Math.round((draftRange.end / duration) * ov.width);
+        const rw = Math.max(6, rx2 - rx1);
+
+        // 2. Dim regions OUTSIDE the analysis window so the active range pops
+        // cleanly even on brickwalled waveforms.
+        ov.ctx.save();
+        ov.ctx.fillStyle = palette.bg;
+        ov.ctx.globalAlpha = 0.65;
+        if (rx1 > 0) ov.ctx.fillRect(0, 0, rx1, ov.height);
+        if (rx1 + rw < ov.width) {
+          ov.ctx.fillRect(rx1 + rw, 0, ov.width - (rx1 + rw), ov.height);
+        }
+        ov.ctx.restore();
+
+        // 3. Crisp frame + left/right pill handles ON TOP of the waveform.
+        ov.ctx.strokeStyle = palette.fg;
+        ov.ctx.lineWidth = 1.5;
+        ov.ctx.strokeRect(rx1 + 0.75, 0.75, Math.max(2, rw - 1.5), ov.height - 1.5);
+
+        const pillW = 6;
+        const pillH = 18;
+        const pillY = (ov.height - pillH) / 2;
+        ov.ctx.fillStyle = palette.fg;
+        for (const edgeX of [rx1, rx1 + rw]) {
+          const px = Math.max(0, Math.min(ov.width - pillW, edgeX - pillW / 2));
+          ov.ctx.beginPath();
+          ov.ctx.roundRect(px, pillY, pillW, pillH, 3);
+          ov.ctx.fill();
+        }
+
+        // 4. Detail viewport bracket at the bottom edge + red playhead.
+        const wx = (from / duration) * ov.width;
+        const ww = Math.max(3, (span / duration) * ov.width);
+        ov.ctx.fillStyle = GRID_COLOR;
+        ov.ctx.fillRect(wx, ov.height - 3, ww, 3);
+
         ov.ctx.strokeStyle = PLAYHEAD_COLOR;
-        ov.ctx.lineWidth = 1;
+        ov.ctx.lineWidth = 1.5;
         ov.ctx.beginPath();
         const hx = Math.round((head / duration) * ov.width) + 0.5;
         ov.ctx.moveTo(hx, 0);
@@ -298,19 +365,27 @@ export default function WaveformView({
       dt.ctx.strokeStyle = PLAYHEAD_COLOR;
       dt.ctx.lineWidth = 1;
       dt.ctx.beginPath();
-      const hx = Math.round(((head - from) / DETAIL_SPAN_S) * dt.width) + 0.5;
+      const hx = Math.round(((head - from) / span) * dt.width) + 0.5;
       dt.ctx.moveTo(hx, 0);
       dt.ctx.lineTo(hx, dt.height);
       dt.ctx.stroke();
     }
-  }, [overviewPeaks, samples, sampleRate, duration, customBpm, customOffset, player]);
+  }, [
+    overviewPeaks,
+    samples,
+    sampleRate,
+    duration,
+    detailSpan,
+    draftRange,
+    customBpm,
+    customOffset,
+    player,
+  ]);
 
-  // Redraw on any static change (grid, size, theme, seek).
   useEffect(() => {
     draw();
   }, [draw, playhead, resolvedTheme]);
 
-  // While playing, drive both the redraw and the playhead readout off rAF.
   useEffect(() => {
     if (!playing) return;
     const tick = () => {
@@ -336,14 +411,14 @@ export default function WaveformView({
       setPlaying(false);
       setPlayhead(player.currentTime);
     } else {
+      if (player.currentTime < draftRange.start || player.currentTime >= draftRange.end) {
+        player.seek(draftRange.start);
+        setPlayhead(player.currentTime);
+      }
       void player.play().then(() => setPlaying(player.isPlaying));
     }
-  }, [player]);
+  }, [player, draftRange]);
 
-  // Spacebar toggles playback from anywhere on the page, matching every other
-  // media player's convention — except while the user is actually typing
-  // (an input/textarea/contenteditable, or the BPM/offset form), where space
-  // has to reach the field instead of hijacking it.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.code !== "Space" && e.key !== " ") return;
@@ -375,18 +450,119 @@ export default function WaveformView({
     [player],
   );
 
+  const hitTestOverview = useCallback(
+    (clientX: number, clientY: number, el: HTMLElement): "left" | "right" | "move" | "seek" => {
+      if (duration <= 0) return "seek";
+      const rect = el.getBoundingClientRect();
+      const x = clientX - rect.left;
+      const y = clientY - rect.top;
+      const rx1 = (draftRange.start / duration) * rect.width;
+      const rx2 = (draftRange.end / duration) * rect.width;
+      if (Math.abs(x - rx1) <= HANDLE_HIT_PX) return "left";
+      if (Math.abs(x - rx2) <= HANDLE_HIT_PX) return "right";
+      if (x > rx1 && x < rx2 && y <= MOVE_BAR_HEIGHT_PX) return "move";
+      return "seek";
+    },
+    [duration, draftRange],
+  );
+
+  const minRangeSpan = Math.min(MIN_ANALYSIS_SPAN_S, duration);
+
   return (
     <div ref={containerRef} className="flex flex-col gap-2">
+      <div className="flex items-center justify-between text-xs text-muted-foreground">
+        <span>
+          Analysis window:{" "}
+          <span className="font-mono text-foreground">
+            {formatShortTime(draftRange.start)}–{formatShortTime(draftRange.end)}
+          </span>
+        </span>
+        {(draftRange.start > 0.5 || draftRange.end < duration - 0.5) && (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={() => onAnalysisRangeCommit({ start: 0, end: duration })}
+          >
+            Full song
+          </Button>
+        )}
+      </div>
+
       <canvas
         ref={overviewRef}
         style={{ height: OVERVIEW_HEIGHT }}
-        className="w-full cursor-pointer rounded-lg border border-border"
+        className={`w-full rounded-lg border border-border ${hoverCursor}`}
         onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId);
-          seekFromEvent(e.clientX, e.currentTarget, 0, duration);
+          const el = e.currentTarget;
+          el.setPointerCapture(e.pointerId);
+          const hit = hitTestOverview(e.clientX, e.clientY, el);
+          if (hit === "left") {
+            dragRef.current = { kind: "left" };
+          } else if (hit === "right") {
+            dragRef.current = { kind: "right" };
+          } else if (hit === "move") {
+            const rect = el.getBoundingClientRect();
+            const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            dragRef.current = {
+              kind: "move",
+              anchorTime: frac * duration,
+              origStart: draftRange.start,
+              origEnd: draftRange.end,
+            };
+          } else {
+            dragRef.current = { kind: "seek" };
+            seekFromEvent(e.clientX, el, 0, duration);
+          }
         }}
         onPointerMove={(e) => {
-          if (e.buttons === 1) seekFromEvent(e.clientX, e.currentTarget, 0, duration);
+          const el = e.currentTarget;
+          const drag = dragRef.current;
+          if (!drag) {
+            const hit = hitTestOverview(e.clientX, e.clientY, el);
+            setHoverCursor(
+              hit === "left" || hit === "right"
+                ? "cursor-ew-resize"
+                : hit === "move"
+                  ? "cursor-grab"
+                  : "cursor-pointer",
+            );
+            return;
+          }
+          if (drag.kind === "seek") {
+            seekFromEvent(e.clientX, el, 0, duration);
+            return;
+          }
+          const rect = el.getBoundingClientRect();
+          const t = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * duration;
+          if (drag.kind === "left") {
+            setDraftRange((prev) => ({
+              start: Math.min(t, prev.end - minRangeSpan),
+              end: prev.end,
+            }));
+          } else if (drag.kind === "right") {
+            setDraftRange((prev) => ({
+              start: prev.start,
+              end: Math.max(t, prev.start + minRangeSpan),
+            }));
+          } else if (drag.kind === "move") {
+            const widthS = drag.origEnd - drag.origStart;
+            const delta = t - drag.anchorTime;
+            const nextStart = Math.max(0, Math.min(duration - widthS, drag.origStart + delta));
+            setDraftRange({ start: nextStart, end: nextStart + widthS });
+          }
+        }}
+        onPointerUp={() => {
+          const drag = dragRef.current;
+          dragRef.current = null;
+          if (
+            drag &&
+            drag.kind !== "seek" &&
+            (Math.abs(draftRange.start - analysisRange.start) > 0.05 ||
+              Math.abs(draftRange.end - analysisRange.end) > 0.05)
+          ) {
+            onAnalysisRangeCommit(draftRange);
+          }
         }}
       />
       <canvas
@@ -394,35 +570,50 @@ export default function WaveformView({
         style={{ height: DETAIL_HEIGHT }}
         className="w-full cursor-pointer rounded-lg border border-border"
         onPointerDown={(e) =>
-          seekFromEvent(e.clientX, e.currentTarget, detailFrom, DETAIL_SPAN_S)
+          seekFromEvent(e.clientX, e.currentTarget, detailFrom, detailSpan)
         }
       />
 
-      <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
-        <Button type="button" variant="outline" size="xs" onClick={togglePlay}>
-          {playing ? "Pause" : "Play"}
-        </Button>
-        <span className="font-mono tabular-nums">
-          {formatTime(startSeconds + playhead)} / {formatTime(startSeconds + duration)}
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-3">
+          <Button type="button" variant="outline" size="xs" onClick={togglePlay}>
+            {playing ? "Pause" : "Play"}
+          </Button>
+          <span className="font-mono tabular-nums">
+            {formatTime(playhead)} / {formatTime(duration)}
+          </span>
+          <div className="flex items-center gap-1.5">
+            <Label htmlFor="waveform-volume" className="text-xs font-normal">
+              Volume
+            </Label>
+            <input
+              id="waveform-volume"
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={volume}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                setVolume(v);
+                persistOption("volume", v);
+              }}
+              className="h-1 w-24 cursor-pointer appearance-none rounded-full bg-border accent-foreground"
+            />
+          </div>
+        </div>
+
         <div className="flex items-center gap-1.5">
-          <Label htmlFor="waveform-volume" className="text-xs font-normal">
-            Volume
-          </Label>
-          <input
-            id="waveform-volume"
-            type="range"
-            min={0}
-            max={1}
-            step={0.01}
-            value={volume}
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              setVolume(v);
-              persistOption("volume", v);
-            }}
-            className="h-1 w-24 cursor-pointer appearance-none rounded-full bg-border accent-foreground"
-          />
+          <span>Zoom</span>
+          <Button type="button" variant="outline" size="xs" onClick={() => zoomBy(1.25)}>
+            -
+          </Button>
+          <span className="w-10 text-center font-mono tabular-nums">
+            {detailSpan.toFixed(1)}s
+          </span>
+          <Button type="button" variant="outline" size="xs" onClick={() => zoomBy(0.8)}>
+            +
+          </Button>
         </div>
       </div>
 

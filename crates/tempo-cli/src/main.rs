@@ -7,7 +7,9 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use serde::Serialize;
-use tempo_core::{detect_with_onsets, estimate_meter, DetectOptions, MeterEstimate, TempoResult};
+use tempo_core::{
+    detect_sections, detect_with_onsets, estimate_meter, DetectOptions, MeterEstimate, TempoResult,
+};
 
 use tempo_cli::decode::decode_audio_file;
 
@@ -49,6 +51,9 @@ struct SharedOptions {
     /// behavior, which may report triplet-feel songs at 3x their tempo).
     #[arg(long)]
     no_subharmonic_preference: bool,
+    /// Auto-detect tempo sections across the full audio slice (variable BPM).
+    #[arg(long)]
+    sections: bool,
 }
 
 #[derive(Subcommand)]
@@ -151,6 +156,32 @@ fn run_single(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (samples, sample_rate) = decode_audio_file(file)?;
     let slice = slice_to_range(&samples, sample_rate, options);
+    if options.sections {
+        let sections = detect_sections(slice, sample_rate, &detect_options_from(options));
+        for sec in &sections {
+            if sec.steady {
+                let top = sec.results.first();
+                let meter_s = sec
+                    .meter
+                    .as_ref()
+                    .map(|m| format!(" {}", m.notation))
+                    .unwrap_or_default();
+                if let Some(r) = top {
+                    println!(
+                        "[SECTION] {:5.1}s..{:5.1}s  {:.2} BPM (off {:.0}ms){}",
+                        sec.start,
+                        sec.end,
+                        r.bpm,
+                        r.offset * 1000.0,
+                        meter_s
+                    );
+                }
+            } else {
+                println!("[SECTION] {:5.1}s..{:5.1}s  unsteady", sec.start, sec.end);
+            }
+        }
+        return Ok(());
+    }
     let (onsets, results, context) =
         detect_with_onsets(slice, sample_rate, &detect_options_from(options));
 

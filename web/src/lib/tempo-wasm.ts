@@ -18,8 +18,14 @@ export interface MeterEstimateOut {
 
 export interface AnalyzeResult {
   results: TempoCandidate[];
-  // Returned by the wasm module for parity with the CLI, but intentionally
-  // not surfaced in the UI — meter estimation accuracy hasn't held up well.
+  meterEstimate: MeterEstimateOut | null;
+}
+
+export interface TempoSectionOut {
+  start: number;
+  end: number;
+  steady: boolean;
+  results: TempoCandidate[];
   meterEstimate: MeterEstimateOut | null;
 }
 
@@ -32,6 +38,11 @@ export interface AnalyzeOptions {
 interface WasmExports {
   default: (wasmUrl: string) => Promise<unknown>;
   analyze: (samples: Float32Array, sampleRate: number, opts: unknown) => AnalyzeResult;
+  analyze_sections: (
+    samples: Float32Array,
+    sampleRate: number,
+    opts: unknown,
+  ) => TempoSectionOut[];
 }
 
 let modulePromise: Promise<WasmExports> | null = null;
@@ -59,4 +70,13 @@ export async function analyzeAudio(
 ): Promise<AnalyzeResult> {
   const mod = await loadWasm();
   return mod.analyze(samples, sampleRate, opts);
+}
+
+export async function analyzeSections(
+  samples: Float32Array,
+  sampleRate: number,
+  opts: AnalyzeOptions = {},
+): Promise<TempoSectionOut[]> {
+  const mod = await loadWasm();
+  return mod.analyze_sections(samples, sampleRate, opts);
 }

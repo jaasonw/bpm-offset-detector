@@ -16,10 +16,12 @@ mod meter;
 mod offset;
 mod onset;
 mod polyfit;
+mod sections;
 mod window;
 
 pub use meter::MeterEstimate;
 pub use polyfit::{polyfit_cubic, polyval};
+pub use sections::TempoSection;
 
 /// A single detected onset (the start of a sound), at a sample position
 /// with a strength weight.
@@ -154,4 +156,16 @@ pub fn estimate_meter(
         offset,
         context.triplet_feel,
     )
+}
+
+/// Detects tempo sections across the full audio clip, splitting variable-BPM
+/// tracks into steady sections and unsteady/rubato bridges while collapsing
+/// constant-BPM tracks into a single section.
+pub fn detect_sections(
+    samples: &[f32],
+    sample_rate: u32,
+    opts: &DetectOptions,
+) -> Vec<TempoSection> {
+    let onsets = onset::find_onsets(samples, sample_rate);
+    sections::detect_sections(&onsets, samples, sample_rate, opts)
 }

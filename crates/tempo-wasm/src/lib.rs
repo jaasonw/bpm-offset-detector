@@ -7,7 +7,7 @@
 //! here in the response shape for parity with the CLI and future use.)
 
 use serde::{Deserialize, Serialize};
-use tempo_core::{detect_with_onsets, estimate_meter, DetectOptions};
+use tempo_core::{detect_sections, detect_with_onsets, estimate_meter, DetectOptions};
 use wasm_bindgen::prelude::*;
 
 #[derive(Deserialize)]
@@ -50,6 +50,16 @@ struct MeterOut {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct AnalyzeOut {
+    results: Vec<ResultOut>,
+    meter_estimate: Option<MeterOut>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SectionOut {
+    start: f64,
+    end: f64,
+    steady: bool,
     results: Vec<ResultOut>,
     meter_estimate: Option<MeterOut>,
 }
@@ -103,4 +113,51 @@ pub fn analyze(samples: &[f32], sample_rate: u32, opts: JsValue) -> Result<JsVal
     };
 
     serde_wasm_bindgen::to_value(&out).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Auto-detects tempo sections across the full mono `f32` PCM buffer, returning
+/// an array of `{ start, end, steady, results, meterEstimate }`.
+#[wasm_bindgen]
+pub fn analyze_sections(
+    samples: &[f32],
+    sample_rate: u32,
+    opts: JsValue,
+) -> Result<JsValue, JsValue> {
+    let opts: AnalyzeOptions = if opts.is_undefined() || opts.is_null() {
+        AnalyzeOptions::default()
+    } else {
+        serde_wasm_bindgen::from_value(opts).map_err(|e| JsValue::from_str(&e.to_string()))?
+    };
+
+    let detect_opts = DetectOptions {
+        min_bpm: opts.min_bpm,
+        max_bpm: opts.max_bpm,
+        subharmonic_preference: opts.subharmonic_preference,
+    };
+
+    let sections: Vec<SectionOut> = detect_sections(samples, sample_rate, &detect_opts)
+        .into_iter()
+        .map(|s| SectionOut {
+            start: s.start,
+            end: s.end,
+            steady: s.steady,
+            results: s
+                .results
+                .into_iter()
+                .map(|r| ResultOut {
+                    bpm: r.bpm,
+                    offset: r.offset,
+                    fitness: r.fitness,
+                })
+                .collect(),
+            meter_estimate: s.meter.map(|m| MeterOut {
+                time_signature: m.notation,
+                confidence: m.confidence,
+                ambiguous: m.ambiguous,
+                experimental: true,
+            }),
+        })
+        .collect();
+
+    serde_wasm_bindgen::to_value(&sections).map_err(|e| JsValue::from_str(&e.to_string()))
 }

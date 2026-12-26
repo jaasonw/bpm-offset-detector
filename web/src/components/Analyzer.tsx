@@ -2,49 +2,60 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type DragEvent } from "react";
 import { decodeToMono, type DecodedAudio } from "@/lib/decode-audio";
-import { analyzeAudio, type AnalyzeResult } from "@/lib/tempo-wasm";
-import WaveformView from "@/components/WaveformView";
+import {
+  analyzeAudio,
+  analyzeSections,
+  type AnalyzeResult,
+  type TempoSectionOut,
+} from "@/lib/tempo-wasm";
+import WaveformView, { type AnalysisRange } from "@/components/WaveformView";
 import { loadSavedOptions, persistOption } from "@/lib/options-storage";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 
+const DEFAULT_ANALYSIS_SECONDS = 60;
+
 function formatOffset(seconds: number): string {
   return `${Math.round(seconds * 1000)}ms`;
+}
+
+function formatShortTime(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  const mins = Math.floor(s / 60);
+  const secs = s % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function wrapOffset(songOffsetSeconds: number, bpm: number): number {
+  if (bpm <= 0) return songOffsetSeconds;
+  const interval = 60 / bpm;
+  return ((songOffsetSeconds % interval) + interval) % interval;
 }
 
 export default function Analyzer() {
   const [minBpm, setMinBpm] = useState(40);
   const [maxBpm, setMaxBpm] = useState(260);
-  const [start, setStart] = useState(0);
-  const [duration, setDuration] = useState(60);
-  // Mirrors the committed numbers above as free-typed text: a controlled
-  // number input that snaps an emptied field back to "0" makes it impossible
-  // to clear and retype, so these stay uncommitted strings until blur/submit.
   const [minBpmInput, setMinBpmInput] = useState(() => String(minBpm));
   const [maxBpmInput, setMaxBpmInput] = useState(() => String(maxBpm));
-  const [startInput, setStartInput] = useState(() => String(start));
-  const [durationInput, setDurationInput] = useState(() => String(duration));
   const [status, setStatus] = useState<"idle" | "decoding" | "analyzing" | "done" | "error">(
     "idle",
   );
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<AnalyzeResult | null>(null);
-  // Kept so the waveform view draws exactly the PCM that was analyzed — the
-  // returned offsets are relative to this slice, not to the source file.
+  const [sections, setSections] = useState<TempoSectionOut[]>([]);
+  const [activeSectionIndex, setActiveSectionIndex] = useState<number | null>(null);
   const [decoded, setDecoded] = useState<DecodedAudio | null>(null);
+  const [analysisRange, setAnalysisRange] = useState<AnalysisRange>({ start: 0, end: 60 });
   const [selectedIndex, setSelectedIndex] = useState(0);
-  // Bumped per completed analysis and used as WaveformView's key, so a new
-  // file gets a fresh player and transport rather than an in-place reset.
-  const [runId, setRunId] = useState(0);
+  // Bumped per newly loaded file so WaveformView remounts for a new song,
+  // but stays mounted (preserving playback/zoom) when only the analysis range moves.
+  const [fileId, setFileId] = useState(0);
   const [currentFile, setCurrentFile] = useState<File | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fieldId = useId();
 
-  // Restore saved options on mount. Runs once, after hydration, so there's
-  // no server/client mismatch to worry about (defaults above always match
-  // the server-rendered markup).
   useEffect(() => {
     const saved = loadSavedOptions();
     /* eslint-disable react-hooks/set-state-in-effect */
@@ -56,29 +67,16 @@ export default function Analyzer() {
       setMaxBpm(saved.maxBpm);
       setMaxBpmInput(String(saved.maxBpm));
     }
-    if (typeof saved.start === "number") {
-      setStart(saved.start);
-      setStartInput(String(saved.start));
-    }
-    if (typeof saved.duration === "number") {
-      setDuration(saved.duration);
-      setDurationInput(String(saved.duration));
-    }
     /* eslint-enable react-hooks/set-state-in-effect */
   }, []);
 
-  /** Parses the free-typed option fields, falling back to the last committed
-   *  number for anything unparseable (e.g. emptied mid-edit), and pushes both
-   *  the committed state and its text mirror back in sync. Returns the parsed
-   *  values directly so a caller doesn't have to wait a render for state to
-   *  catch up before starting an analysis with them. */
   const commitOptions = useCallback(() => {
     const commit = (
       raw: string,
       current: number,
       setNum: (v: number) => void,
       setStr: (v: string) => void,
-      key: "minBpm" | "maxBpm" | "start" | "duration",
+      key: "minBpm" | "maxBpm",
     ) => {
       const parsed = parseFloat(raw);
       const next = Number.isFinite(parsed) ? parsed : current;
@@ -90,63 +88,169 @@ export default function Analyzer() {
     return {
       minBpm: commit(minBpmInput, minBpm, setMinBpm, setMinBpmInput, "minBpm"),
       maxBpm: commit(maxBpmInput, maxBpm, setMaxBpm, setMaxBpmInput, "maxBpm"),
-      start: commit(startInput, start, setStart, setStartInput, "start"),
-      duration: commit(durationInput, duration, setDuration, setDurationInput, "duration"),
     };
-  }, [minBpmInput, maxBpmInput, startInput, durationInput, minBpm, maxBpm, start, duration]);
+  }, [minBpmInput, maxBpmInput, minBpm, maxBpm]);
 
-  const runAnalysis = useCallback(
-    async (file: File, opts?: { minBpm: number; maxBpm: number; start: number; duration: number }) => {
-      const { minBpm: mn, maxBpm: mx, start: st, duration: du } = opts ?? {
-        minBpm,
-        maxBpm,
-        start,
-        duration,
-      };
-      setCurrentFile(file);
+  const analyzeRange = useCallback(
+    async (
+      audio: DecodedAudio,
+      range: AnalysisRange,
+      opts?: { minBpm: number; maxBpm: number },
+    ) => {
+      const { minBpm: mn, maxBpm: mx } = opts ?? { minBpm, maxBpm };
       setError(null);
-      setResult(null);
-      setDecoded(null);
-      setSelectedIndex(0);
+      setStatus("analyzing");
       try {
-        setStatus("decoding");
-        const decodedAudio = await decodeToMono(file, st, du);
-        const { samples, sampleRate } = decodedAudio;
-        if (samples.length === 0) {
-          throw new Error("Decoded to zero samples — check the start/duration range.");
+        const startSample = Math.max(0, Math.floor(range.start * audio.sampleRate));
+        const endSample = Math.min(
+          audio.samples.length,
+          Math.ceil(range.end * audio.sampleRate),
+        );
+        const slice = audio.samples.subarray(startSample, endSample);
+        if (slice.length === 0) {
+          throw new Error("Analysis window is empty.");
         }
-        setStatus("analyzing");
-        const out = await analyzeAudio(samples, sampleRate, {
+        const raw = await analyzeAudio(slice, audio.sampleRate, {
           minBpm: mn,
           maxBpm: mx,
         });
+        // Convert slice-relative offsets back to full-song beat phase.
+        const out: AnalyzeResult = {
+          ...raw,
+          results: raw.results.map((r) => ({
+            ...r,
+            offset: wrapOffset(range.start + r.offset, r.bpm),
+          })),
+        };
         setResult(out);
-        setDecoded(decodedAudio);
-        setRunId((n) => n + 1);
+        setSelectedIndex(0);
+        setActiveSectionIndex(null);
         setStatus("done");
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
         setStatus("error");
       }
     },
-    [start, duration, minBpm, maxBpm],
+    [minBpm, maxBpm],
+  );
+
+  const runSectionDetection = useCallback(
+    async (audio: DecodedAudio, opts?: { minBpm: number; maxBpm: number }) => {
+      const { minBpm: mn, maxBpm: mx } = opts ?? { minBpm, maxBpm };
+      setError(null);
+      setStatus("analyzing");
+      try {
+        const detected = await analyzeSections(audio.samples, audio.sampleRate, {
+          minBpm: mn,
+          maxBpm: mx,
+        });
+        setSections(detected);
+        const firstIdx = Math.max(
+          0,
+          detected.findIndex((s) => s.steady && s.results.length > 0),
+        );
+        const chosen = detected[firstIdx];
+        if (chosen) {
+          setActiveSectionIndex(firstIdx);
+          setAnalysisRange({ start: chosen.start, end: chosen.end });
+          setResult({ results: chosen.results, meterEstimate: chosen.meterEstimate });
+          setSelectedIndex(0);
+          setStatus("done");
+        } else {
+          const fallbackRange: AnalysisRange = {
+            start: 0,
+            end: Math.min(DEFAULT_ANALYSIS_SECONDS, audio.durationSeconds),
+          };
+          setAnalysisRange(fallbackRange);
+          await analyzeRange(audio, fallbackRange, { minBpm: mn, maxBpm: mx });
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+        setStatus("error");
+      }
+    },
+    [minBpm, maxBpm, analyzeRange],
+  );
+
+  const loadFile = useCallback(
+    async (file: File) => {
+      setCurrentFile(file);
+      setError(null);
+      setResult(null);
+      setSections([]);
+      setActiveSectionIndex(null);
+      setDecoded(null);
+      setSelectedIndex(0);
+      try {
+        setStatus("decoding");
+        const decodedAudio = await decodeToMono(file);
+        if (decodedAudio.samples.length === 0) {
+          throw new Error("Decoded to zero samples.");
+        }
+        setDecoded(decodedAudio);
+        setFileId((n) => n + 1);
+        await runSectionDetection(decodedAudio);
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+        setStatus("error");
+      }
+    },
+    [runSectionDetection],
   );
 
   const busy = status === "decoding" || status === "analyzing";
 
   const handleReanalyze = useCallback(() => {
     const opts = commitOptions();
-    if (currentFile) void runAnalysis(currentFile, opts);
-  }, [currentFile, runAnalysis, commitOptions]);
+    if (decoded) {
+      if (activeSectionIndex !== null || sections.length > 1) {
+        void runSectionDetection(decoded, opts);
+      } else {
+        void analyzeRange(decoded, analysisRange, opts);
+      }
+    } else if (currentFile) {
+      void loadFile(currentFile);
+    }
+  }, [
+    decoded,
+    activeSectionIndex,
+    sections.length,
+    analysisRange,
+    currentFile,
+    runSectionDetection,
+    analyzeRange,
+    loadFile,
+    commitOptions,
+  ]);
+
+  const handleSelectSection = useCallback(
+    (idx: number) => {
+      const sec = sections[idx];
+      if (!sec) return;
+      setActiveSectionIndex(idx);
+      setAnalysisRange({ start: sec.start, end: sec.end });
+      setResult({ results: sec.results, meterEstimate: sec.meterEstimate });
+      setSelectedIndex(0);
+    },
+    [sections],
+  );
+
+  const handleRangeCommit = useCallback(
+    (next: AnalysisRange) => {
+      setAnalysisRange(next);
+      if (decoded) void analyzeRange(decoded, next);
+    },
+    [decoded, analyzeRange],
+  );
 
   const handleDrop = useCallback(
     (e: DragEvent<HTMLDivElement>) => {
       e.preventDefault();
       setDragActive(false);
       const file = e.dataTransfer.files?.[0];
-      if (file) void runAnalysis(file);
+      if (file) void loadFile(file);
     },
-    [runAnalysis],
+    [loadFile],
   );
 
   return (
@@ -172,7 +276,7 @@ export default function Analyzer() {
           className="hidden"
           onChange={(e) => {
             const file = e.target.files?.[0];
-            if (file) void runAnalysis(file);
+            if (file) void loadFile(file);
             e.target.value = "";
           }}
         />
@@ -242,32 +346,6 @@ export default function Analyzer() {
               onBlur={commitOptions}
             />
           </div>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor={`${fieldId}-start`} className="text-xs text-muted-foreground">
-              Start (sec)
-            </Label>
-            <Input
-              id={`${fieldId}-start`}
-              type="number"
-              inputMode="decimal"
-              value={startInput}
-              onChange={(e) => setStartInput(e.target.value)}
-              onBlur={commitOptions}
-            />
-          </div>
-          <div className="flex flex-col gap-1">
-            <Label htmlFor={`${fieldId}-duration`} className="text-xs text-muted-foreground">
-              Duration (sec)
-            </Label>
-            <Input
-              id={`${fieldId}-duration`}
-              type="number"
-              inputMode="decimal"
-              value={durationInput}
-              onChange={(e) => setDurationInput(e.target.value)}
-              onBlur={commitOptions}
-            />
-          </div>
           {/* Invisible submit target: without a submit control, Enter in a
               multi-field form doesn't reliably fire onSubmit in every browser. */}
           <button type="submit" className="hidden" aria-hidden="true" tabIndex={-1} />
@@ -282,45 +360,71 @@ export default function Analyzer() {
 
       {result && (
         <div className="flex flex-col gap-2">
-          <table className="w-full border-collapse text-sm">
-            <thead>
-              <tr className="border-b border-border text-left">
-                <th className="py-1 pr-4 font-medium">BPM</th>
-                <th className="py-1 pr-4 font-medium">Offset</th>
-                <th className="py-1 font-medium">Fitness</th>
-              </tr>
-            </thead>
-            <tbody>
-              {result.results.map((r, i) => (
-                <tr
-                  key={i}
-                  aria-selected={i === selectedIndex}
-                  tabIndex={0}
-                  onClick={() => setSelectedIndex(i)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelectedIndex(i);
-                    }
-                  }}
-                  className={`cursor-pointer outline-none ${
-                    i === selectedIndex
-                      ? "bg-accent font-semibold text-foreground"
-                      : "text-muted-foreground hover:bg-accent/50"
-                  }`}
-                >
-                  <td className="py-1 pr-4">
-                    {r.bpm.toFixed(2)}
-                    {/* Ranking is a separate signal from selection — the top
-                        candidate stays marked even while inspecting another. */}
-                    {i === 0 && <span className="ml-1.5 text-xs font-normal">(top)</span>}
-                  </td>
-                  <td className="py-1 pr-4">{formatOffset(r.offset)}</td>
-                  <td className="py-1">{r.fitness.toFixed(3)}</td>
+          {sections.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {sections.map((sec, idx) => {
+                const active = activeSectionIndex === idx;
+                const label = sec.steady && sec.results[0]
+                  ? `${formatShortTime(sec.start)}–${formatShortTime(sec.end)} · ${sec.results[0].bpm.toFixed(2)}`
+                  : `${formatShortTime(sec.start)}–${formatShortTime(sec.end)} · unsteady`;
+                return (
+                  <Button
+                    key={idx}
+                    type="button"
+                    variant={active ? "default" : "outline"}
+                    size="xs"
+                    onClick={() => handleSelectSection(idx)}
+                  >
+                    {label}
+                  </Button>
+                );
+              })}
+            </div>
+          )}
+
+          {result.results.length > 0 ? (
+            <table className="w-full border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-border text-left">
+                  <th className="py-1 pr-4 font-medium">BPM</th>
+                  <th className="py-1 pr-4 font-medium">Offset</th>
+                  <th className="py-1 font-medium">Fitness</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {result.results.map((r, i) => (
+                  <tr
+                    key={i}
+                    aria-selected={i === selectedIndex}
+                    tabIndex={0}
+                    onClick={() => setSelectedIndex(i)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedIndex(i);
+                      }
+                    }}
+                    className={`cursor-pointer outline-none ${
+                      i === selectedIndex
+                        ? "bg-accent font-semibold text-foreground"
+                        : "text-muted-foreground hover:bg-accent/50"
+                    }`}
+                  >
+                    <td className="py-1 pr-4">
+                      {r.bpm.toFixed(2)}
+                      {i === 0 && <span className="ml-1.5 text-xs font-normal">(top)</span>}
+                    </td>
+                    <td className="py-1 pr-4">{formatOffset(r.offset)}</td>
+                    <td className="py-1">{r.fitness.toFixed(3)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <p className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">
+              No steady beat detected in this section.
+            </p>
+          )}
 
           {result.meterEstimate && (
             <div className="flex items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs">
@@ -334,14 +438,15 @@ export default function Analyzer() {
             </div>
           )}
 
-          {decoded && result.results[selectedIndex] && (
+          {decoded && (
             <WaveformView
-              key={runId}
+              key={fileId}
               samples={decoded.samples}
               sampleRate={decoded.sampleRate}
-              startSeconds={start}
-              bpm={result.results[selectedIndex].bpm}
-              offset={result.results[selectedIndex].offset}
+              bpm={result.results[selectedIndex]?.bpm ?? 0}
+              offset={result.results[selectedIndex]?.offset ?? 0}
+              analysisRange={analysisRange}
+              onAnalysisRangeCommit={handleRangeCommit}
             />
           )}
         </div>

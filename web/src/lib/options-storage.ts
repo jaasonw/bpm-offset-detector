@@ -6,8 +6,6 @@ const STORAGE_KEY = "tempo-detector-options";
 export interface SavedOptions {
   minBpm: number;
   maxBpm: number;
-  start: number;
-  duration: number;
   volume: number;
 }
 
