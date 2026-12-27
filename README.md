@@ -10,7 +10,7 @@ Open source under GPL-3.0. Runs natively as a CLI or in the browser with WebAsse
 - **Acoustic and drumless tracks.** A neural beat tracker follows melody and harmony too, so soft piano, guitar, and vocal intros stay on beat.
 - **Automatic section detection.** Finds tempo changes and rubato bridges across the full song (`--sections`, default on the web).
 - **Time signature estimates.** Detects `4/4`, `3/4`, `6/8`, and `12/8`, and reports `unknown` when rhythm is unclear.
-- **Private and instant.** Runs locally in your browser inside a ~758 KB WebAssembly module with no server upload or account.
+- **Private and instant.** Runs locally in your browser inside a ~761 KB WebAssembly module with no server upload or account.
 
 ## How it works
 
@@ -31,7 +31,7 @@ Tested on 1,000 osu! beatmaps never used during training
 - **Beat offset:** `92.9%` within ±40ms of the mapper's timing (`593/638`)
 - **Steady songs:** `98.5%` stay cleanly in one section with no false splits (`722/733`)
 - **Tempo changes:** detects mid-song BPM shifts on `55.6%` of variable-BPM maps (`25/45`)
-- **Time signature:** gives an answer on `93.7%` of songs (`524/559`) and is right `96.4%` of the time (`99.2%` on `4/4`)
+- **Time signature:** gives an answer on `93.0%` of songs (`518/557`) and is right `97.5%` of the time (`99.2%` on `4/4`)
 
 ## Quick start
 

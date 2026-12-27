@@ -92,18 +92,19 @@ Extracted over the winning beat grid (aligned to waveform-peak phase so features
 
 ### Model & 5-fold CV comparison
 
-A `96 -> 64 (ReLU) -> 32 (ReLU) -> 3` MLP (`8,387` params, ~33 KB `f32`, stack-only inference `< 0.05 ms`), trained with class weights `[1.0, 2.0, 3.5]`, AdamW (`wd = 0.1`, 250 epochs), dropout `(0.30, 0.20)`, and Gaussian input jitter (`0.05`).
+A `96 -> 64 (ReLU) -> 32 (ReLU) -> 3` MLP (`8,387` params, ~33 KB `f32`, stack-only inference `< 0.05 ms`), trained on `4,851` combined songs (`1,754` osu!, `698` Ballroom, `2,399` Meter2800 `four`/`three`) with class weights `[1.0, 1.0, 4.0]`, sample weight `0.5` on Meter2800, marginal log-likelihood `-log(p(3/4) + p(6/8))` on Meter2800's coarse `three` class (`3/4` + `6/8` grouped), AdamW (`wd = 0.05`, 250 epochs), dropout `(0.30, 0.20)`, and Gaussian input jitter (`0.05`).
 
-Same-dataset 5-fold song-level CV across `1,754` osu! songs (`1,588` `4/4`, `86` `3/4`, `80` hit-object-verified compound):
+5-fold song-level CV comparison (exact 3-class osu! + Ballroom + general-music Meter2800 binary `four` vs `three`):
 
-| Model | Coverage | Overall Acc | Macro-F1 | 4/4 F1 | 3/4 F1 | 6/8–12/8 F1 |
-|---|---:|---:|---:|---:|---:|---:|
-| Previous DSP heuristic (all songs) | 57.0% | 51.2% | 50.2% | 68.0% | 42.1% | 40.4% |
-| Previous DSP heuristic (committed only) | 57.0% | 89.9% | 65.5% | 95.1% | 49.7% | 51.7% |
-| MLP 84-dim (`64-32`, before sub-beat flux) | 92.5% | 93.6% | 72.3% | 97.3% | 70.5% | 49.1% |
-| **MLP 96-dim (`64-32`, shipped)** | **97.0%** (`@0.65`) | **95.0%** (`96.1%` `@0.65`) | **76.4%** | **98.0%** | **73.0%** | **58.3%** |
+| Model / Dataset | Coverage | Overall Acc | Macro-F1 | 4/4 F1 | 3/4 F1 | 6/8–12/8 F1 | Meter2800 Acc |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Previous DSP heuristic (osu! 1,754, all) | 57.0% | 51.2% | 50.2% | 68.0% | 42.1% | 40.4% | — |
+| Previous DSP heuristic (osu! 1,754, committed) | 57.0% | 89.9% | 65.5% | 95.1% | 49.7% | 51.7% | — |
+| MLP 96-dim (`64-32`, osu! only, 1,754 songs) | 97.0% | 95.0% | 76.4% | 98.0% | 73.0% | 58.3% | — |
+| MLP 96-dim (`64-32`, osu! + Ballroom, 2,452 songs) | 96.5% (`@0.65`) | 95.0% (`96.2%` `@0.65`) | 79.2% | 97.6% | 86.7% | 53.2% | 84.1% (zero-shot) |
+| **MLP 96-dim (`64-32`, + Meter2800, 4,851 songs)** | **95.6%** (`@0.65`) | **95.2%** (`96.5%` `@0.65`) | **79.3%** | **97.7%** | **87.7%** | **52.5%** | **90.0%** |
 
-Larger MLPs (`96-48`, `128-64-32`), LayerNorm+SiLU, Focal loss, Mixup, and 3x/5x ensembles all plateaued at or below `76.4%` macro-F1; minority-class recall is data-limited (`86` `3/4` and `80` compound songs).
+Adding Ballroom (`175` real `3/4` waltzes) and Meter2800 (`2,399` GTZAN/FMA/MagnaTagATune tracks) boosted `3/4` F1 by `+14.7%` over osu!-only (`73.0% -> 87.7%`), lifted general-music accuracy from `84.1%` to `90.0%` (`+5.9%`), and raised committed accuracy on the 299 unseen osu! packs from `93.4%` to `95.1%` at the exact same `33 KB` footprint. Larger ensembles (`3x(64-32)`, `98 KB`) added `+0.3%` macro-F1 for 3x the size.
 
 ## 3. Holdout benchmarks
 
@@ -126,7 +127,7 @@ Evaluated with `tempo-cli --sections --duration 300` on `700` strictly held-out 
 - **Offset within `±40 ms`:** `92.9%` (`593/638`)
 - **Constant-BPM 1-section stability:** `98.5%` (`722/733`)
 - **Variable-BPM multi-section recall:** `55.6%` (`25/45`)
-- **Time signature (`559` labeled maps):** `93.7%` coverage (`524/559`), `96.4%` committed accuracy (`99.2%` precision on `4/4`)
+- **Time signature (`557` labeled maps):** `93.0%` coverage (`518/557`), `97.5%` committed accuracy (`99.2%` precision on `4/4`, up from `96.4%` before Ballroom + Meter2800)
 
 ## Known limitations
 

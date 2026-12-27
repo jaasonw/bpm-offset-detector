@@ -109,12 +109,16 @@ Rules after the model can still change the label:
 
 ## Accuracy
 
-- **5-fold song-level CV** (1,754 osu! songs: 1,588 4/4, 86 3/4, 80 compound):
-  `95.0%` overall accuracy (`96.1%` at `0.65` threshold / `97.0%` coverage),
-  `76.4%` macro-F1 (`4/4` F1 `98.0%`, `3/4` F1 `73.0%`, `6/8–12/8` F1 `58.3%`).
-- **1,000-map strict unseen holdout** (`559` labeled constant-BPM maps):
-  `93.7%` coverage (`524/559`), `96.4%` committed accuracy (`99.2%` precision
-  on `4/4`).
+- **5-fold song-level CV** (4,851 songs: 1,754 osu! + 698 Ballroom + 2,399
+  Meter2800): `95.2%` overall accuracy on exact-label osu! + Ballroom (`96.5%`
+  at `0.65` threshold / `95.6%` coverage), `79.3%` macro-F1 (`4/4` F1 `97.7%`,
+  `3/4` F1 `87.7%`, `6/8–12/8` F1 `52.5%`), and `90.0%` binary accuracy on
+  Meter2800 (`+5.9%` over zero-shot).
+- **299-map unseen pack holdout** (`179` labeled constant-BPM maps): `91.1%`
+  coverage (`163/179`), `95.1%` committed accuracy (up from `93.4%` osu!-only).
+- **1,000-map strict unseen holdout** (`557` labeled constant-BPM maps):
+  `93.0%` coverage (`518/557`), `97.5%` committed accuracy (`99.2%` precision
+  on `4/4`, up from `96.4%` before Ballroom + Meter2800).
 
 See [`docs/architecture-ml.md`](architecture-ml.md) for the full ML pipeline,
 ablations, and beat-tracker evaluation. Use `osu_eval` to compare estimates
