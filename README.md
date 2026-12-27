@@ -21,7 +21,7 @@ For audio `>= 10s` (`crates/tempo-core/src/tcn.rs`):
 3. Measure the repeating spacing of those beats to find BPM and split tempo changes or unsteady bridges. Snap the offset within `[-15ms, +45ms]` onto the waveform attack (`offset.rs`). Rows 2 and 3 offer half-time (`0.5×`), double-time (`2×`), and compound (`2/3×`) alternatives.
 4. Measure beat-by-beat rhythm and chord changes (`meter.rs`), then run a second neural network (~33 KB, `meter_model.rs`) to estimate the time signature. See [`docs/meter-estimation.md`](docs/meter-estimation.md).
 
-Short clips (`< 10s`) and unclear audio fall back to the classic onset and histogram detector (`onset.rs`, `interval.rs`, `gapdata.rs`, `bpm.rs`).
+Short clips (`< 10s`) and unclear audio fall back to the classic onset and histogram detector (`onset.rs`, `interval.rs`, `gapdata.rs`, `bpm.rs`). For full model architecture, training details, and ablations, see [`docs/architecture-ml.md`](docs/architecture-ml.md).
 
 ## Performance
 

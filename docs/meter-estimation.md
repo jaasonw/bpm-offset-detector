@@ -112,12 +112,13 @@ Rules after the model can still change the label:
 - **5-fold song-level CV** (1,754 osu! songs: 1,588 4/4, 86 3/4, 80 compound):
   `95.0%` overall accuracy (`96.1%` at `0.65` threshold / `97.0%` coverage),
   `76.4%` macro-F1 (`4/4` F1 `98.0%`, `3/4` F1 `73.0%`, `6/8–12/8` F1 `58.3%`).
-- **Unseen 299-map ranked pack holdout** (`S1400–S1910`, `179` exact-BPM
-  labeled maps): `92.7%` coverage, `93.4%` committed accuracy (`97.5%`
-  precision on `4/4`).
+- **1,000-map strict unseen holdout** (`559` labeled constant-BPM maps):
+  `93.7%` coverage (`524/559`), `96.4%` committed accuracy (`99.2%` precision
+  on `4/4`).
 
-Use `osu_eval` to compare estimates with mapper data, and read the caveat
-below first.
+See [`docs/architecture-ml.md`](architecture-ml.md) for the full ML pipeline,
+ablations, and beat-tracker evaluation. Use `osu_eval` to compare estimates
+with mapper data, and read the caveat below first.
 
 ## Ground-truth caveat (osu! maps)
 
