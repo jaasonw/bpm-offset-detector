@@ -82,7 +82,8 @@ model from assigning a meter to noise or identical clicks.
 
 `predict_meter_probs` runs a 96 → 64 → 32 → 3 MLP. The three classes are 4/4,
 3/4 and compound (6/8 or 12/8). The weights in `meter_model.rs` were trained
-offline. The training data and script are not in this repository.
+offline using [`training/train_meter.py`](../training/train_meter.py) (datasets
+are kept outside this repository).
 
 ### Step 4 — Abstain on a weak winner
 
@@ -116,8 +117,8 @@ Rules after the model can still change the label:
   Meter2800 (`+5.9%` over zero-shot).
 - **299-map unseen pack holdout** (`179` labeled constant-BPM maps): `91.1%`
   coverage (`163/179`), `95.1%` committed accuracy (up from `93.4%` osu!-only).
-- **1,000-map strict unseen holdout** (`557` labeled constant-BPM maps):
-  `93.0%` coverage (`518/557`), `97.5%` committed accuracy (`99.2%` precision
+- **1,000-map strict unseen holdout** (`563` labeled constant-BPM maps):
+  `92.2%` coverage (`519/563`), `97.9%` committed accuracy (`99.4%` precision
   on `4/4`, up from `96.4%` before Ballroom + Meter2800).
 
 See [`docs/architecture-ml.md`](architecture-ml.md) for the full ML pipeline,

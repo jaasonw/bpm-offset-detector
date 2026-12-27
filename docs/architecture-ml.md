@@ -18,7 +18,7 @@ flowchart LR
     MLP --> METER["Time Signature (4/4, 3/4, 6/8, 12/8, unknown)"]
 ```
 
-All inference runs in pure Rust (`crates/tempo-core`) with `rustfft` as the only crate dependency. The compiled WebAssembly binary (`web/public/wasm/tempo_wasm_bg.wasm`) is ~761 KB total and executes inside a browser Web Worker with no ONNX, WebGPU, or JS ML runtime.
+All inference runs in pure Rust (`crates/tempo-core`) with `rustfft` as the only crate dependency. The compiled WebAssembly binary (`web/public/wasm/tempo_wasm_bg.wasm`) is ~761 KB total and executes inside a browser Web Worker with no ONNX, WebGPU, or JS ML runtime. Offline training and export scripts live in [`training/`](../training/).
 
 Audio shorter than 10s, low-coherence tracks (`coherence < 0.40`), and direct `calculate_bpm` calls fall back to the DSP complex-domain onset and gap-confidence pipeline (`onset.rs`, `interval.rs`, `gapdata.rs`, `bpm.rs`).
 
@@ -48,7 +48,7 @@ Each TCN residual block computes:
 
 ### Offline training & scaling sweep
 
-- **Training corpus:** `2,822` 40-second clips across `2,654` osu! beatmaps (`1,975` constant `4/4`, `190` `3/4`, `213` compound `6/8`/`12/8`, `444` variable-BPM maps centered near tempo changes). Strict song-level 90/10 train/val split.
+- **Training corpus:** `4,518` clips (`2,822` 40-second osu! clips across `2,654` maps + `698` Ballroom tracks + `998` GTZAN tracks, with valid-length loss masking on 30-second tracks). Strict song-level 90/10 train/val split.
 - **Class balancing:** `3/4` and compound clips oversampled `3x` in training batches.
 - **Target widening:** Ground-truth beat and downbeat frames receive `1.0`, with adjacent `±20 ms` frames set to `0.5`.
 - **Augmentations:** Random 30s crop, GPU tempo time-stretch (`0.85x .. 1.18x` via linear interpolation on mel and targets), gain jitter (`0.88x .. 1.12x`), Gaussian noise (`std = 0.05`), and SpecAugment (2–7 mel-band masking + 15–60 frame time masking) to force reliance on harmonic and vocal cues alongside drums.
@@ -61,9 +61,10 @@ Architecture sweep on the song-level validation split (raw peak-picking F1 withi
 | `std_32_8b` (standard `k=3`) | 39,722 | 38.8 KB | 89.3% / 89.4% | 58.7% / 58.7% |
 | `std_48_9b` (standard `k=3`) | 91,802 | 89.7 KB | 91.5% / 91.5% | 66.3% / 66.3% |
 | `dw_64_9b` (depthwise `k=5`) | 88,906 | 86.8 KB | 92.5% / 92.5% | 71.7% / 71.7% |
-| **`dw_96_9b` (depthwise `k=5`)** | **186,794** | **182.4 KB** | **93.2% / 93.1%** | **76.9% / 76.9%** |
+| **`dw_96_9b` (depthwise `k=5`, osu! only)** | **186,794** | **182.4 KB** | 93.2% / 93.1% | 76.9% / 76.9% |
+| **`dw_96_9b` (+ Ballroom + GTZAN, shipped)** | **186,794** | **182.4 KB** | **92.9% / 92.9%** | **78.2% / 78.1%** |
 
-Depthwise-separable blocks beat standard convolutions at equal parameter count (`dw_64_9b` gained `+5.4%` downbeat F1 over `std_48_9b`). `dw_96_9b` sits at the browser Pareto knee: doubling size again (`dw_128_9b`, ~330 KB) doubles WASM latency for `< 0.5%` beat F1 gain.
+Adding Ballroom (`698` tracks) and GTZAN (`998` tracks) raised non-osu! validation Beat F1 from `71.5%` to `89.5%` (`+18.0%`) and Downbeat F1 from `42.2%` to `66.3%` (`+24.1%`) while also lifting osu! exact BPM (`87.0% -> 88.2%`) and variable-BPM recall (`55.6% -> 62.2%`). Depthwise-separable blocks beat standard convolutions at equal parameter count (`dw_64_9b` gained `+5.4%` downbeat F1 over `std_48_9b`). `dw_96_9b` sits at the browser Pareto knee: doubling size again (`dw_128_9b`, ~330 KB) doubles WASM latency for `< 0.5%` beat F1 gain.
 
 ### Folding, quantization, and Rust runtime
 
@@ -122,12 +123,12 @@ Adding Ballroom (`175` real `3/4` waltzes) and Meter2800 (`2,399` GTZAN/FMA/Magn
 
 Evaluated with `tempo-cli --sections --duration 300` on `700` strictly held-out songs (excluded from both TCN and meter training) plus `300` unseen pack maps (`168 ms/song` wall time across 16 threads):
 
-- **BPM octave family:** `98.6%` (`723/733` constant-BPM maps)
-- **BPM exact:** `87.0%` (`638/733`)
-- **Offset within `±40 ms`:** `92.9%` (`593/638`)
-- **Constant-BPM 1-section stability:** `98.5%` (`722/733`)
-- **Variable-BPM multi-section recall:** `55.6%` (`25/45`)
-- **Time signature (`557` labeled maps):** `93.0%` coverage (`518/557`), `97.5%` committed accuracy (`99.2%` precision on `4/4`, up from `96.4%` before Ballroom + Meter2800)
+- **BPM octave family:** `98.5%` (`719/730` constant-BPM maps)
+- **BPM exact:** `88.2%` (`644/730`, up from `87.0%`)
+- **Offset within `±40 ms`:** `93.3%` (`601/644`)
+- **Constant-BPM 1-section stability:** `97.3%` (`710/730`)
+- **Variable-BPM multi-section recall:** `62.2%` (`28/45`, up from `55.6%`)
+- **Time signature (`563` labeled maps):** `92.2%` coverage (`519/563`), `97.9%` committed accuracy (`99.4%` precision on `4/4`)
 
 ## Known limitations
 

@@ -27,11 +27,12 @@ Short clips (`< 10s`) and unclear audio fall back to the classic onset and histo
 
 Tested on 1,000 osu! beatmaps never used during training
 
-- **BPM:** `87.0%` exact (`638/733`), and `98.6%` exact, half, or double (`723/733`)
-- **Beat offset:** `92.9%` within ±40ms of the mapper's timing (`593/638`)
-- **Steady songs:** `98.5%` stay cleanly in one section with no false splits (`722/733`)
-- **Tempo changes:** detects mid-song BPM shifts on `55.6%` of variable-BPM maps (`25/45`)
-- **Time signature:** gives an answer on `93.0%` of songs (`518/557`) and is right `97.5%` of the time (`99.2%` on `4/4`)
+- **BPM:** `88.2%` exact (`644/730`), and `98.5%` exact, half, or double (`719/730`)
+- **Beat offset:** `93.3%` within ±40ms of the mapper's timing (`601/644`)
+- **Steady songs:** `97.3%` stay cleanly in one section with no false splits (`710/730`)
+- **Tempo changes:** detects mid-song BPM shifts on `62.2%` of variable-BPM maps (`28/45`)
+- **Time signature:** gives an answer on `92.2%` of songs (`519/563`) and is right `97.9%` of the time (`99.4%` on `4/4`)
+- **General music:** `89.5%` beat accuracy on non-osu! rock, jazz, classical, and waltz tracks (Ballroom + GTZAN), and `90.0%` time-signature accuracy across 2,399 general-music tracks (Meter2800)
 
 ## Quick start
 
@@ -65,6 +66,7 @@ target/release/tempo-cli batch <folder> --out results.csv [--json]
 - `crates/tempo-cli`: command-line tool (pure-Rust audio decoding) plus the `osu_eval` evaluator.
 - `crates/tempo-wasm`: WebAssembly wrapper around `tempo-core`.
 - `web/`: Next.js static app running the WebAssembly module in a Web Worker.
+- `training/`: offline Python scripts for retraining the neural beat tracker, retraining the time-signature model, and benchmarking beatmap packs.
 
 ## Testing & local evaluation
 
