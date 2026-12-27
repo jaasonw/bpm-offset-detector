@@ -29,15 +29,18 @@ then `npm run build` / deploy as normal.
 ## Architecture
 
 - `src/lib/decode-audio.ts` — decodes the uploaded file via
-  `AudioContext.decodeAudioData` and downmixes to mono `f32`, mirroring
+  `AudioContext.decodeAudioData` at 44.1 kHz and downmixes to mono `f32`, mirroring
   `tempo-cli`'s `decode.rs`. Note: browser decoding doesn't do the CLI's
   gapless MP3 encoder-delay trim, so offsets on some MP3s may run a few
   tens of ms later than the CLI's.
-- `src/lib/tempo-wasm.ts` — fetches `public/wasm/tempo_wasm.js` at runtime
-  (not bundled by webpack/Turbopack — it's a plain static asset) and calls
-  its `analyze()` export.
-- `src/components/Analyzer.tsx` — upload UI, options (min/max BPM,
-  subharmonic preference, start/duration trim), results table.
+- `src/lib/tempo-wasm.ts` — sends analysis calls to a Web Worker so the UI
+  thread never blocks.
+- `src/lib/tempo-worker.ts` — the worker. Loads `public/wasm/tempo_wasm.js`
+  at runtime (not bundled by webpack/Turbopack — it's a plain static asset)
+  and calls its `analyze()` and `analyze_sections()` exports.
+- `src/components/Analyzer.tsx` — upload UI, options (min/max BPM), tempo
+  section picker, results. Runs section detection first and selects the
+  longest steady section.
 
 ## Deploy on Vercel
 
