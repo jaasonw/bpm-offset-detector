@@ -20,6 +20,28 @@ function formatOffset(seconds: number): string {
   return `${Math.round(seconds * 1000)}ms`;
 }
 
+function formatCandidateLabel(
+  r: { bpm: number; fitness: number },
+  index: number,
+  all: readonly { bpm: number; fitness: number }[],
+): string {
+  if (index > 0) {
+    const base = all[0]?.bpm ?? 0;
+    if (base > 0) {
+      const ratio = r.bpm / base;
+      if (Math.abs(ratio - 2 / 3) < 0.03) return "Compound (2/3×)";
+      if (Math.abs(ratio - 1.5) < 0.04) return "Compound (3/2×)";
+    }
+  }
+  const maxFit = all.reduce((m, item) => Math.max(m, item.fitness), 0);
+  const pct =
+    maxFit > 100.5
+      ? Math.round((Math.max(0, r.fitness) / maxFit) * 100)
+      : Math.round(Math.max(0, Math.min(100, r.fitness)));
+  const level = pct >= 75 ? "High" : pct >= 45 ? "Medium" : "Low";
+  return `${level} (${pct}%)`;
+}
+
 function formatShortTime(seconds: number): string {
   const s = Math.max(0, Math.round(seconds));
   const mins = Math.floor(s / 60);
@@ -395,7 +417,7 @@ export default function Analyzer() {
                 <tr className="border-b border-border text-left">
                   <th className="py-1 pr-4 font-medium">BPM</th>
                   <th className="py-1 pr-4 font-medium">Offset</th>
-                  <th className="py-1 font-medium">Fitness</th>
+                  <th className="py-1 font-medium">Confidence</th>
                 </tr>
               </thead>
               <tbody>
@@ -422,7 +444,9 @@ export default function Analyzer() {
                       {i === 0 && <span className="ml-1.5 text-xs font-normal">(top)</span>}
                     </td>
                     <td className="py-1 pr-4">{formatOffset(r.offset)}</td>
-                    <td className="py-1">{r.fitness.toFixed(3)}</td>
+                    <td className="py-1">
+                      {formatCandidateLabel(r, i, result.results)}
+                    </td>
                   </tr>
                 ))}
               </tbody>

@@ -699,8 +699,19 @@ export default function WaveformView({
               2x
             </Button>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-xs font-normal">Offset</span>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={customBpm <= 0}
+              onClick={() => {
+                if (customBpm > 0) applyOffsetMs(customOffset * 1000 - 30000 / customBpm);
+              }}
+            >
+              -1/2 beat
+            </Button>
             <Button
               type="button"
               variant="outline"
@@ -732,6 +743,17 @@ export default function WaveformView({
               onClick={() => applyOffsetMs(customOffset * 1000 + 10)}
             >
               +10ms
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              disabled={customBpm <= 0}
+              onClick={() => {
+                if (customBpm > 0) applyOffsetMs(customOffset * 1000 + 30000 / customBpm);
+              }}
+            >
+              +1/2 beat
             </Button>
           </div>
         </div>

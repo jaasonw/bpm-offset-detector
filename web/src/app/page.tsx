@@ -12,23 +12,23 @@ export default function Home() {
       </main>
       <footer className="mt-6 flex flex-col items-center gap-1 text-xs text-muted-foreground">
         <p>
-          Algorithm by{" "}
+          Based on{" "}
+          <a
+            href="https://github.com/nathanstep55/bpm-offset-detector"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline hover:text-foreground"
+          >
+            @nathanstep55&apos;s work
+          </a>{" "}
+          and{" "}
           <a
             href="https://github.com/jaasonw/bpm-offset-detector/blob/main/original-paper/report.pdf"
             target="_blank"
             rel="noopener noreferrer"
             className="underline hover:text-foreground"
           >
-            Bram van de Wetering
-          </a>
-          , based on{" "}
-          <a
-            href="https://github.com/nathanstep55/bpm-offset-detector/blob/main/doc/syslab-version/paper.pdf"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="underline hover:text-foreground"
-          >
-            Nathan Stephenson&apos;s implementation
+            Bram van de Wetering&apos;s paper
           </a>
         </p>
         <p>
