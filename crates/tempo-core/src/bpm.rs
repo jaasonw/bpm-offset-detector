@@ -5,7 +5,10 @@
 //! are close, and returns the top 3.
 //!
 //! Ported from `CalculateBPM`, `RemoveDuplicates`, and `RoundBPMValues` in
-//! `FindTempo_standalone.cpp`.
+//! `FindTempo_standalone.cpp`, with two changes: rounding compares raw
+//! (not normalized) confidence, and the second opinion subtracts a uniform
+//! noise floor instead of the fitted curve. The accent-based ranking passes
+//! (`apply_*`) are not in the reference.
 
 use crate::gapdata::GapData;
 use crate::interval::scan_intervals;
@@ -19,10 +22,10 @@ pub(crate) fn calculate_bpm(
     calculate_bpm_with_context(onsets, sample_rate, opts).0
 }
 
-/// Like `calculate_bpm`, but also reports whether the subharmonic
-/// preference pass re-labeled the top candidate as its 1/3 subharmonic
-/// (i.e. the song shows triplet-subdivision evidence), for downstream
-/// analysis like meter estimation.
+/// Like `calculate_bpm`, but also reports whether the 3:1 subharmonic pass
+/// or the 3:2 compound pass changed the top candidate (i.e. the song shows
+/// triplet-subdivision evidence), for downstream analysis like meter
+/// estimation.
 pub(crate) fn calculate_bpm_with_context(
     onsets: &[Onset],
     sample_rate: u32,
@@ -679,7 +682,7 @@ mod tests {
     #[test]
     fn detects_known_fractional_bpm() {
         // 118.879 BPM is the "Move Your Feet" ground truth from the paper's
-        // dataset (doc/syslab-version/paper.tex, Table tab:onsetmethods).
+        // dataset (original/doc/syslab-version/paper.tex, Table tab:onsetmethods).
         let sample_rate = 44100u32;
         let true_bpm = 118.879;
         let interval = (sample_rate as f64 * 60.0 / true_bpm).round() as usize;
@@ -847,7 +850,7 @@ mod tests {
     #[test]
     fn subharmonic_preference_can_be_disabled() {
         // With the preference layer off, the triplet train falls back to
-        // raw reference behavior: the 3x harmonic wins.
+        // the raw scan ranking: the 3x harmonic wins.
         let sample_rate = 44100u32;
         let onsets = triplet_train(68.0, 120, 2.5, sample_rate);
         let opts = DetectOptions {

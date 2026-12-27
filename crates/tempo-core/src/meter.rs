@@ -1,8 +1,8 @@
 //! Experimental time signature (meter) estimation.
 //!
 //! Given the beat grid (from BPM + offset), detected onsets, and raw mono PCM,
-//! estimates how beats group into bars by combining three beat-synchronous
-//! periodicity channels:
+//! estimates how beats group into bars from three kinds of beat-synchronous
+//! periodicity:
 //!
 //! 1. **Onset accent** — summed onset strengths near each beat (falls back to
 //!    waveform leading-edge energy when onset strengths are uniform).
@@ -12,11 +12,9 @@
 //! 3. **Harmonic change** — beat-to-beat 12-bin chroma cosine distance over the
 //!    beat sustain window, which spikes on chord changes at bar boundaries.
 //!
-//! Each active channel is scored via mean-centered autocorrelation over
-//! candidate groupings `g` in `{2, 3, 4, 6}` and combined with peak-weighted
-//! averaging. Composite groupings must beat their proper divisors by an
-//! explicit margin so harmonic leakage and phrase accents do not hijack simple
-//! meters into 6/8 or 12/8.
+//! These channels, plus sub-beat phase profiles and summary values, form a
+//! 96-value feature vector. A small MLP (`meter_model.rs`) maps it to 4/4,
+//! 3/4 or compound, and rules in `estimate_meter` pick the final notation.
 //!
 //! Only the beats-per-bar grouping is estimated (plus compound 6/8 and 12/8
 //! labeling when triplet subdivisions are detected). Treat the output as a
@@ -76,18 +74,19 @@ const MIN_HARM_VARIANCE: f64 = 4e-4;
 /// An estimated time signature. Experimental — see module docs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeterEstimate {
-    /// Estimated beats per bar (2, 3, 4, 5, 6, 7, or 12), or 0 when the
+    /// Estimated beats per bar (2, 3, 4, or 6), or 0 when the
     /// metrical structure was too weak to group ("unknown").
     pub beats_per_bar: usize,
-    /// Conventional notation for the estimate (e.g. "3/4", "4/4", "5/4",
-    /// "6/8"), or "unknown" when `confidence` is below the reliability floor.
+    /// Conventional notation for the estimate ("3/4", "4/4", "6/8" or
+    /// "12/8"), or "unknown" when the stage abstains.
     /// The denominator is a convention, not a measured quantity.
     pub notation: String,
-    /// Heuristic confidence in [0, 1]: the combined autocorrelation score of
-    /// the winning grouping. Below ~0.3 the estimate is "unknown".
+    /// Confidence in [0, 1]: the model's probability for the winning class.
+    /// Below `CONFIDENCE_FLOOR` the estimate is "unknown". When the audio is
+    /// too unstructured to classify, this is the peak autocorrelation.
     pub confidence: f64,
-    /// True when a non-multiple runner-up grouping scored nearly as well
-    /// (>= 80%), most notably for 6/8 vs 3/4.
+    /// True when the second class has at least `AMBIGUITY_RATIO` of the
+    /// winner's probability.
     pub ambiguous: bool,
 }
 
@@ -95,11 +94,10 @@ pub struct MeterEstimate {
 /// `offset` over the given audio. Returns `None` when there's too little
 /// data (few beats, or no measurable periodic structure at all).
 ///
-/// `triplet_feel` should come from the BPM stage's subharmonic preference
-/// pass (see `DetectionContext`): when the song has triplet subdivisions
-/// (either from `triplet_feel` or measured directly from inter-beat onsets),
-/// a winning 2-beat grouping is reported as 6/8 and a winning 4-beat grouping
-/// as 12/8, since the beat unit is compound.
+/// `triplet_feel` should come from the BPM stage's triplet passes (see
+/// `DetectionContext`): when the song has triplet subdivisions (either from
+/// `triplet_feel` or measured directly from inter-beat onsets), a 4/4 result
+/// is reported as 6/8 or 12/8, since the beat unit is compound.
 pub(crate) fn estimate_meter(
     onsets: &[Onset],
     samples: &[f32],
@@ -270,7 +268,7 @@ fn beat_accents(
         .collect()
 }
 
-/// Extracts an 84-dimensional beat-synchronous feature vector for meter
+/// Extracts a 96-dimensional beat-synchronous feature vector for meter
 /// classification:
 /// - `[0..60]`: lags `1..=12` Pearson autocorrelation for 5 channels
 ///   (onset accent, low/mid/high attack bands, chroma harmonic novelty).
@@ -278,6 +276,7 @@ fn beat_accents(
 /// - `[72..84]`: 12 summary scalars (triplet flag, triplet/duple log-ratio,
 ///   normalized log BPM, 3 channel-active flags, 5 channel lag 2..=6 peaks,
 ///   and mean lag-3 minus lag-4 contrast).
+/// - `[84..96]`: 12-bin sub-beat waveform attack-energy profile.
 ///
 /// Returns `None` when fewer than 8 beats are available.
 pub fn extract_meter_features(

@@ -2,17 +2,14 @@
 //! they were derived from, finds the position of the first beat for each
 //! candidate.
 //!
-//! Ported from `GetBaseOffsetValue`, `ComputeSlopes`, `AdjustForOffbeats`,
-//! and `CalculateOffset` in `FindTempo_standalone.cpp`. Per the design
-//! doc's validation gate, this port is faithful to the reference algorithm;
-//! whether it's reliable enough to ship as non-experimental is decided by
-//! the synthetic end-to-end tests in `lib.rs`, since upstream's own offset
-//! detection is documented as broken and of unknown cause.
+//! `ComputeSlopes` and `AdjustForOffbeats` are ported from
+//! `FindTempo_standalone.cpp`. `GetBaseOffsetValue`, its onset-histogram
+//! phase vote, is replaced by a scan of every phase against waveform slopes
+//! (see `slopes_best_phase`). That scan already covers the offbeat phase, so
+//! `adjust_for_offbeats` rarely changes the result.
 //!
-//! One deliberate deviation from the reference for efficiency (not
-//! behavior): `ComputeSlopes` doesn't depend on BPM, so this port computes
-//! it once and reuses it across every candidate instead of recomputing it
-//! per candidate.
+//! `ComputeSlopes` doesn't depend on BPM, so it runs once and is reused
+//! across every candidate instead of once per candidate.
 
 use crate::TempoResult;
 
@@ -26,6 +23,56 @@ pub(crate) fn calculate_offset(samples: &[f32], sample_rate: u32, results: &mut 
         t.offset = slopes_best_phase(&slopes, sample_rate, t.bpm);
         t.offset = adjust_for_offbeats(sample_rate, &slopes, t.offset, t.bpm);
     }
+}
+
+/// Refines a neural beat offset (`base_offset` in seconds) locally within
+/// `[-15ms, +45ms]` to lock onto the exact physical waveform attack transient
+/// without risking an offbeat jump.
+pub(crate) fn snap_offset_to_transient(
+    samples: &[f32],
+    sample_rate: u32,
+    bpm: f64,
+    base_offset: f64,
+) -> f64 {
+    if samples.is_empty() || sample_rate == 0 || bpm <= 0.0 {
+        return base_offset;
+    }
+    let interval_s = 60.0 / bpm;
+    let interval = sample_rate as f64 * interval_s;
+    let slopes = compute_slopes(samples, sample_rate);
+    let edge = slope_half_window(sample_rate);
+    let valid_end = slopes.len().saturating_sub(edge);
+    if valid_end <= edge {
+        return base_offset;
+    }
+
+    let mut best_offset = base_offset.rem_euclid(interval_s);
+    let mut best_score = f64::NEG_INFINITY;
+
+    for delta_ms in -15..=45 {
+        let cand_s = (base_offset + delta_ms as f64 * 0.001).rem_euclid(interval_s);
+        let mut sum = 0.0;
+        let mut count = 0usize;
+        let mut pos = cand_s * sample_rate as f64;
+        while (pos as usize) < slopes.len() {
+            let i = pos as usize;
+            if i >= edge && i < valid_end {
+                sum += slopes[i];
+                count += 1;
+            }
+            pos += interval;
+        }
+        if count > 0 {
+            let avg = sum / count as f64;
+            if avg > best_score + PLATEAU_EPSILON {
+                best_score = avg;
+                best_offset = cand_s;
+            } else if avg >= best_score - PLATEAU_EPSILON {
+                best_offset = cand_s;
+            }
+        }
+    }
+    best_offset
 }
 
 /// Finds the beat phase with the most waveform leading-edge support:

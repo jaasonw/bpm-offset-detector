@@ -1,10 +1,8 @@
-//! wasm-bindgen bindings for `tempo-core`, exposing a single `analyze`
-//! function for browser use. Callers decode audio with the Web Audio API's
+//! wasm-bindgen bindings for `tempo-core`, exposing `analyze` and
+//! `analyze_sections` for browser use. Callers decode audio with the Web Audio API's
 //! `decodeAudioData`, downmix to mono `f32`, and pass the PCM straight in —
 //! mirrors `tempo-cli`'s `ResultOut`/`MeterOut` JSON shape so the web UI and
-//! CLI `--json` output stay in sync. (The web UI doesn't currently surface
-//! meter estimation — accuracy hasn't held up well enough — but it's kept
-//! here in the response shape for parity with the CLI and future use.)
+//! CLI `--json` output stay in sync.
 
 use serde::{Deserialize, Serialize};
 use tempo_core::{detect_sections, detect_with_onsets, estimate_meter, DetectOptions};

@@ -1,13 +1,14 @@
-//! `tempo-core`: a pure, dependency-light implementation of Bram van de
-//! Wetering's tempo (BPM) and beat-offset detection algorithm, as documented
-//! in `doc/syslab-version/paper.tex` and originally implemented in
-//! `FindTempo_standalone.cpp` (this crate is an independent Rust port, not a
-//! translation of that GPL-licensed code).
+//! `tempo-core`: a pure, dependency-light tempo (BPM) and beat-offset
+//! detector, based on Bram van de Wetering's "Non-causal Beat Tracking for
+//! Rhythm Games" (`original-paper/report.pdf`) and its implementation in
+//! `original/FindTempo_standalone.cpp`. The interval scan follows that
+//! method; several other stages do not. The "Notes on fidelity" section of
+//! `README.md` lists every deviation.
 //!
 //! This crate has no file I/O and no threading dependency, so it compiles
 //! cleanly to WebAssembly: callers supply already-decoded mono `f32` PCM
 //! samples (e.g. from `symphonia` natively, or from the Web Audio API's
-//! `decodeAudioData` in a future WASM build) and get back tempo candidates.
+//! `decodeAudioData` in the web app) and get back tempo candidates.
 
 mod bpm;
 mod gapdata;
@@ -18,6 +19,7 @@ mod offset;
 mod onset;
 mod polyfit;
 mod sections;
+mod tcn;
 mod window;
 
 pub use meter::{extract_meter_features, MeterEstimate, METER_FEATURE_DIM};
@@ -33,9 +35,9 @@ pub struct Onset {
     /// Relative accent/salience of the onset (mean 1.0 across a detection
     /// run, from ODF peak height). The BPM scan deliberately ignores this
     /// and votes with constant weight (the paper found constant strengths
-    /// more accurate for the scan); strengths are used only by the
-    /// subharmonic preference pass and meter estimation, where accent
-    /// structure is the relevant signal.
+    /// more accurate for the scan); strengths are used only by the BPM
+    /// ranking passes and meter estimation, where accent structure is the
+    /// relevant signal.
     pub strength: f64,
 }
 
@@ -68,14 +70,11 @@ pub struct DetectOptions {
     /// keeps the shortest beat interval far above the 2048-sample analysis
     /// window, so there's no algorithmic constraint anywhere near this).
     pub max_bpm: f64,
-    /// When true (default), a post-processing pass re-labels a winning
-    /// candidate as its 1/3 subharmonic when the evidence supports it
-    /// (accented beat phase dominates the subharmonic's phase clusters AND
-    /// the 1/3 and 2/3 subdivision phases contain real onsets). This fixes
-    /// triplet-feel songs being reported at 3x their true tempo. Only /3 is
-    /// considered — /2 is deliberately excluded because even/odd backbeat
-    /// accenting makes half-tempo intrinsically competitive on any
-    /// even-tempo song, so a /2 rule cannot avoid false tempo-halving.
+    /// When true (default), accent-based passes may override the scan's
+    /// ranking: 3:1 subharmonic, 3:2 demotion and promotion, 4:3 demotion,
+    /// and 2:1 octave preference (see `bpm.rs`). When false, all five are
+    /// skipped. This does not restore reference behavior: onset detection,
+    /// fitness normalization and offset selection still differ.
     pub subharmonic_preference: bool,
 }
 
@@ -113,10 +112,10 @@ pub fn detect(samples: &[f32], sample_rate: u32, opts: &DetectOptions) -> Vec<Te
 /// Extra context from a detection run, for downstream analysis.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DetectionContext {
-    /// True when the subharmonic preference pass re-labeled the top
-    /// candidate as its 1/3 subharmonic — i.e. the song shows triplet
-    /// (compound-meter) subdivision evidence. Meter estimation uses this to
-    /// report a confident 2- or 4-beat grouping as 6/8 or 12/8.
+    /// True when the 3:1 subharmonic pass or the 3:2 compound pass changed
+    /// the top candidate — i.e. the song shows triplet (compound-meter)
+    /// subdivision evidence. Meter estimation uses this to report a duple
+    /// grouping as 6/8 or 12/8.
     pub triplet_feel: bool,
 }
 
@@ -129,14 +128,29 @@ pub fn detect_with_onsets(
     opts: &DetectOptions,
 ) -> (Vec<Onset>, Vec<TempoResult>, DetectionContext) {
     let onsets = onset::find_onsets(samples, sample_rate);
+    if let Some(acts) = tcn::run_neural_tracker(samples, sample_rate) {
+        if let Some((mut results, coh)) = tcn::decode_bpm_offset(&acts.beat, opts) {
+            if coh >= 0.40 {
+                let dur = samples.len() as f64 / sample_rate as f64;
+                tcn::snap_results_to_transients(samples, sample_rate, 0.0, dur, &mut results);
+                return (
+                    onsets,
+                    results,
+                    DetectionContext {
+                        triplet_feel: false,
+                    },
+                );
+            }
+        }
+    }
     let (mut results, triplet_feel) = bpm::calculate_bpm_with_context(&onsets, sample_rate, opts);
     calculate_offset(samples, sample_rate, &mut results);
     (onsets, results, DetectionContext { triplet_feel })
 }
 
 /// Estimates the time signature over the beat grid implied by a detection
-/// result. Experimental: only the beats-per-bar grouping (2, 3, 4, 6, 12)
-/// is estimated, from per-beat accent periodicity, and the estimate is a
+/// result. Experimental: only the beats-per-bar grouping (2, 3, 4, 6)
+/// is estimated, from beat-synchronous features, and the estimate is a
 /// hint rather than ground truth (see the meter module docs). Returns
 /// `None` when there's too little data to estimate. Pass the
 /// [`DetectionContext`] returned by [`detect_with_onsets`] (or
@@ -168,5 +182,8 @@ pub fn detect_sections(
     opts: &DetectOptions,
 ) -> Vec<TempoSection> {
     let onsets = onset::find_onsets(samples, sample_rate);
+    if let Some(sections) = tcn::detect_sections_neural(samples, sample_rate, &onsets, opts) {
+        return sections;
+    }
     sections::detect_sections(&onsets, samples, sample_rate, opts)
 }

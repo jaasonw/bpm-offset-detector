@@ -122,11 +122,8 @@ fn call_me_maybe() {
         return;
     };
     assert_top_bpm(&json, 120.0);
-    // "2/4" is accepted alongside "4/4": a backbeat puts a strong accent on
-    // every second beat, so a strong-weak-strong-weak pattern with no
-    // distinct 4-beat cycle genuinely correlates best at lag 2. This is the
-    // documented, musically defensible reading (docs/meter-estimation.md),
-    // not a wrong answer — it only differs from mapper notation convention.
+    // "2/4" is accepted alongside "4/4" from the earlier heuristic, which
+    // could report a backbeat as 2/4. The current model never reports 2/4.
     assert_meter_not_wrong(&json, &["4/4", "2/4"]);
 }
 
@@ -223,9 +220,8 @@ fn no_title() {
 /// (subdivision salience >= 35%); Dear You's is 27%.
 ///
 /// Offset and meter are NOT asserted: this is a 2008-era map (looser
-/// timing standards), and the experimental meter stage currently reports
-/// 6/8 for this song — a known limitation, deferred (its lag-6
-/// autocorrelation wins over the mapper's 4/4).
+/// timing standards), and the earlier meter heuristic reported 6/8 against
+/// the mapper's 4/4. The current model has not been checked on this song.
 #[test]
 fn dear_you() {
     let Some(json) = analyze("Dear You.mp3") else {
@@ -247,7 +243,6 @@ fn honeycolor() {
     };
     assert_top_bpm(&json, 180.0);
     assert_offset(&json, 0.726, 180.0);
-    // See call_me_maybe: lag-2 backbeat correlation, documented as
-    // musically defensible rather than wrong.
+    // See call_me_maybe for why "2/4" is accepted.
     assert_meter_not_wrong(&json, &["4/4", "2/4"]);
 }

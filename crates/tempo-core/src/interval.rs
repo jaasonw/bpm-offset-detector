@@ -5,7 +5,8 @@
 //!
 //! Ported from `FillCoarseIntervals`, `FillIntervalRange`,
 //! `FindBestInterval`, and the scanning/normalization loop in
-//! `CalculateBPM` in `FindTempo_standalone.cpp`.
+//! `CalculateBPM` in `FindTempo_standalone.cpp`. Unlike the reference, the
+//! bias curve is fitted against BPM instead of interval length.
 
 use crate::gapdata::GapData;
 use crate::polyfit::{polyfit_cubic, polyval};

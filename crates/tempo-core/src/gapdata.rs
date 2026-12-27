@@ -78,6 +78,9 @@ impl GapData {
         let half_window = self.window_size / 2;
         let mut area = 0.0;
 
+        // Window indices stay relative to the unclamped start. The reference
+        // uses the clamped one, which misaligns the window (and gives a
+        // cluster at phase 0 only 8% of its weight) when it wraps below 0.
         let orig_begin = gap_pos as i64 - half_window as i64;
         let mut begin_onset = orig_begin;
         let mut end_onset = gap_pos as i64 + half_window as i64;
@@ -141,9 +144,9 @@ impl GapData {
     }
 
     /// Like `confidence_for_bpm`, but onsets vote with their `strength`
-    /// (accent) instead of a constant `1.0`. Used only by the subharmonic
-    /// preference pass, where accent structure is the signal that
-    /// distinguishes a true fundamental from its triplet harmonic.
+    /// (accent) instead of a constant `1.0`. Used only by the BPM ranking
+    /// passes, where accent structure is the signal that distinguishes the
+    /// true beat from a related tempo.
     pub(crate) fn confidence_for_bpm_weighted(&mut self, onsets: &[Onset], interval_f: f64) -> f64 {
         debug_assert_eq!(
             self.downsample, 0,

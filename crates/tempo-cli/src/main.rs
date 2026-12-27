@@ -48,14 +48,14 @@ struct SharedOptions {
     /// Print results as JSON instead of human-readable text.
     #[arg(long)]
     json: bool,
-    /// Disable the subharmonic preference pass (revert to raw reference
-    /// behavior, which may report triplet-feel songs at 3x their tempo).
+    /// Disable all accent-based BPM ranking passes (3:1, 3:2, 4:3 and 2:1)
+    /// and report the raw scan ranking.
     #[arg(long)]
     no_subharmonic_preference: bool,
     /// Auto-detect tempo sections across the full audio slice (variable BPM).
     #[arg(long)]
     sections: bool,
-    /// Print the 84-dim beat-synchronous meter feature vector as compact JSON.
+    /// Print the 96-dim beat-synchronous meter feature vector as compact JSON.
     #[arg(long, hide = true)]
     meter_features: bool,
 }

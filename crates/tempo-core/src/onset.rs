@@ -10,7 +10,10 @@
 //! interval, become onsets, with sub-hop position refinement via parabolic
 //! interpolation of the ODF around each peak.
 //!
-//! The adaptive threshold follows the reference paper's §3.2.2 formula
+//! Differences from `aubio`'s complex mode (0.4.9): no spectral whitening,
+//! log compression, ODF smoothing or -70 dB silence gate.
+//!
+//! The adaptive threshold follows the 2016 report's §3.2.2 formula
 //! (`median(D(w)) + α⟨D(w)⟩` over `w = {n-5..n+1}`) rather than a
 //! multiplicative one — see `THRESHOLD_MEAN_WEIGHT` for why that distinction
 //! decides whether real music yields hundreds of onsets or almost none.
@@ -21,7 +24,7 @@ use rustfft::FftPlanner;
 
 const WINDOW_SIZE: usize = 1024;
 const HOP_SIZE: usize = WINDOW_SIZE / 4; // 256
-/// Adaptive-threshold window, per the reference paper's §3.2.2: the frames
+/// Adaptive-threshold window, per the 2016 report's §3.2.2: the frames
 /// `{n-5, ..., n+1}` — deliberately asymmetric (five frames of history, one
 /// of lookahead), so the threshold is set mostly by what came *before* the
 /// candidate rather than by its own post-transient decay.
@@ -44,8 +47,8 @@ const THRESHOLD_WINDOW_POST: usize = 1;
 /// 100 BPM. The paper's additive form is ~1.1x the median when median ≈ mean,
 /// and recovers 450-550 onsets/60s uniformly across the same material.
 const THRESHOLD_MEAN_WEIGHT: f64 = 0.1;
-const ODF_FLOOR: f64 = 1e-6; // avoids picking noise as "peaks" in near-silent audio
-const MIN_INTER_ONSET_SECONDS: f64 = 0.02; // 20ms, matches aubio's default minimum inter-onset interval
+const ODF_FLOOR: f64 = 1e-6; // rejects digital silence only; not the report's -70 dB gate
+const MIN_INTER_ONSET_SECONDS: f64 = 0.02; // aubio's library default is 50ms
 /// STFT-based onset detection has inherent analysis latency: the ODF only
 /// reacts once a transient has entered the (1024-sample) analysis window,
 /// so the frame that wins the peak-picking competition is systematically
@@ -67,7 +70,7 @@ pub(crate) fn find_onsets(samples: &[f32], sample_rate: u32) -> Vec<Onset> {
     // express relative accent (this onset vs typical onsets in the same
     // audio) rather than an absolute spectral magnitude. The main pipeline
     // deliberately uses constant weights (see gapdata.rs); strengths exist
-    // for the subharmonic preference pass and meter estimation.
+    // for the BPM ranking passes and meter estimation.
     if !onsets.is_empty() {
         let mean = onsets.iter().map(|o| o.strength).sum::<f64>() / onsets.len() as f64;
         if mean > 0.0 {
